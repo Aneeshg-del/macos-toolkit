@@ -207,7 +207,9 @@ assert_contains "8GB swap total" "swap_total_mib: 6144.00" "$out_ai8"
 assert_contains "8GB swap used" "swap_used_mib: 5059.00" "$out_ai8"
 assert_contains "8GB storage gib" "storage_available_gib: 94.7" "$out_ai8"
 assert_contains "8GB battery cycles" "battery_cycle_count: 142" "$out_ai8"
-assert_contains "8GB battery condition good" "battery_condition_estimate: good" "$out_ai8"
+assert_contains "8GB battery ratio pct" "battery_capacity_ratio_pct: 91" "$out_ai8"
+assert_contains "8GB battery neutral high_estimate" "battery_capacity_estimate: high_estimate" "$out_ai8"
+assert_not_contains "no service_recommended claim" "service_recommended" "$out_ai8"
 assert_contains "8GB ai readiness tier" "ai_readiness_tier: constrained_8gb_small_quantized_1b_4b" "$out_ai8"
 assert_not_contains "ioreg serial stripped" "SECRET_SERIAL_12345" "$out_ai8"
 assert_not_contains "ioreg device stripped" "SECRET_DEVICE" "$out_ai8"
@@ -223,7 +225,7 @@ out_desk="$(main --share --ai-readiness)"
 assert_contains "desktop intel arch" "architecture: x86_64" "$out_desk"
 assert_contains "desktop 24GB tier" "ai_readiness_tier: comfortable_24_32gb_quantized_14b" "$out_desk"
 assert_contains "desktop pressure normal" "memory_pressure_level: normal" "$out_desk"
-assert_contains "desktop battery not_present" "battery_condition_estimate: not_present" "$out_desk"
+assert_contains "desktop battery not_present" "battery_capacity_estimate: not_present" "$out_desk"
 
 # 10. Weird / missing pressure, swap, ioreg output
 FIXTURE_PRESSURE="weird"
@@ -234,7 +236,12 @@ FIXTURE_IOREG='  "CycleCount" = -5
 out_weird="$(main --share --ai-readiness)"
 assert_contains "weird pressure unavailable" "memory_pressure_level: unavailable" "$out_weird"
 assert_contains "weird swap total unavailable" "swap_total_mib: unavailable" "$out_weird"
-assert_contains "weird battery condition unavailable" "battery_condition_estimate: unavailable" "$out_weird"
+assert_contains "weird battery estimate unavailable" "battery_capacity_estimate: unavailable" "$out_weird"
+
+# 10b. Neutral capacity estimate bands & mismatched >200% ratio rejection
+assert_eq "ratio 70% moderate_estimate" "70 moderate_estimate" "$(estimate_battery_capacity_ratio 5000 3500)"
+assert_eq "ratio 55% low_estimate" "55 low_estimate" "$(estimate_battery_capacity_ratio 5000 2750)"
+assert_eq "ratio >200% mismatched unavailable" "unavailable unavailable" "$(estimate_battery_capacity_ratio 1000 2500)"
 
 # 11. Issue #3: Bounded read-only cleanup preview on synthetic home tree
 syn_home="$FIXTURE_TMP/syn_home"
@@ -410,6 +417,30 @@ assert_contains "timeout ping sent unavailable" "net_external_probe_a_sent: unav
 assert_contains "malformed ping unavailable" "net_external_probe_b_status: unavailable" "$out_net_fail"
 assert_contains "malformed ping recv unavailable" "net_external_probe_b_received: unavailable" "$out_net_fail"
 assert_not_contains "malformed ping hides raw text" "SECRET_RAW" "$out_net_fail"
+
+# 13. Interrupt trap restoration (normal exit and simulated INT)
+trap 'printf "ORIG_INT\n"' INT
+trap 'printf "ORIG_TERM\n"' TERM
+run_network_section 1 0 >/dev/null
+assert_contains "INT trap restored on normal exit" "ORIG_INT" "$(trap -p INT)"
+assert_contains "TERM trap restored on normal exit" "ORIG_TERM" "$(trap -p TERM)"
+_interrupt_route_spy() {
+  case "$1" in
+    /sbin/route) kill -INT "$$" ;;
+    *) return 1 ;;
+  esac
+}
+int_out="$(
+  trap 'printf "CALLER_INT\n"' INT
+  trap 'printf "CALLER_TERM\n"' TERM
+  run_net_cmd() { _interrupt_route_spy "$@"; }
+  rc=0
+  run_network_section 1 0 >/dev/null 2>&1 || rc=$?
+  printf 'RC=%s INT=%s TERM=%s\n' "$rc" "$(trap -p INT)" "$(trap -p TERM)"
+)"
+assert_contains "INT trap restored on interrupt" "CALLER_INT" "$int_out"
+assert_contains "TERM trap restored on interrupt" "CALLER_TERM" "$int_out"
+trap - INT TERM
 
 printf '\nFixture summary: %d passed, %d failed\n' "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]

@@ -18,11 +18,12 @@ Excluded by design: full-home or root scans, Documents/Desktop/Media, browser pr
 
 ## Safety guarantees
 
-- Never follows symlinks on the home directory, parent components, or target directories (`skipped_symlink`).
+- Never follows symlinks on `$HOME`, checked relative parent components, or target directories (`skipped_symlink`). **Limitation:** symlinked ancestors *above* `$HOME` are not checked.
+- Check-then-`du` is **not race-proof (TOCTOU)**; directories may change between inspection and measurement.
 - Never crosses mounted volumes (`-xdev` / `du -P -x -s -k`).
 - Skips missing directories (`missing`) and non-directories (`skipped_not_dir`).
-- Stops safely on denied permissions and marks the result `partial`.
-- Caps traversal per category at `50,000` entries (`skipped_bound_exceeded`) to avoid stalling 8 GB Macs.
+- Stops safely on denied permissions and marks the result `partial` (also marks `partial` when `find` exits with a non-`SIGPIPE` error during enumeration).
+- Caps enumeration at `50,000` entries per category (`skipped_bound_exceeded`). **Limitation:** an entry-count cap does **not** guarantee a hard wall-clock scan timeout on slow or heavily contended filesystems.
 - `--share` emits category labels, status, observed KiB, and notes only — **no filenames or private paths**.
 
 ## APFS & manual review caveats

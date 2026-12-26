@@ -37,7 +37,10 @@ Excluded by design:
 | `battery_power_source` | `ac`, `battery`, or `unknown` | `unknown` |
 | `battery_charging_state` | `charging`, `discharging`, `charged`, `not_charging`, or `unavailable` | `unavailable` |
 | `battery_cycle_count` | Battery cycle count integer | `unavailable` |
-| `battery_condition_estimate` | `good` (≥80%), `fair` (60–79%), `service_recommended` (<60%), `not_present` | `unavailable` |
+| `battery_capacity_ratio_pct` | Observed max/design capacity percentage estimate (0–200; rejects mismatched >200% or zero design values) | `unavailable` |
+| `battery_capacity_estimate` | Neutral label: `high_estimate` (≥80%), `moderate_estimate` (60–79%), `low_estimate` (<60%), `not_present` — **not Apple's service diagnosis** | `unavailable` |
+
+> **Battery field caveat:** `AppleRawMaxCapacity`, `NominalChargeCapacity`, and `DesignCapacity` meanings and scaling vary across macOS releases and Apple Silicon vs. Intel hardware. The reported capacity ratio is an informational estimate only and does **not** replace macOS System Settings battery health or Apple's service diagnosis.
 | `ai_readiness_tier` | Included only with `--ai-readiness` | `unavailable` |
 | `ai_readiness_note` | Conservative caveat (with `--ai-readiness`) | — |
 | `report_status` | `complete` | — |

@@ -178,21 +178,23 @@ parse_ioreg_battery_fields() {
   ' 2>/dev/null || true
 }
 
-estimate_battery_condition() {
+estimate_battery_capacity_ratio() {
+  # Returns "<ratio_pct> <label>" where label is neutral estimate terminology,
+  # NOT Apple's service diagnosis. Rejects zero/missing/grossly mismatched (>200%) fields.
   local dc="${1:-}" mc="${2:-}"
   if [[ "$dc" =~ ^[0-9]+$ ]] && [[ "$mc" =~ ^[0-9]+$ ]] && [ "$dc" -gt 0 ] 2>/dev/null; then
     local pct
     pct="$(/usr/bin/awk -v d="$dc" -v m="$mc" 'BEGIN { printf "%d", (m * 100.0) / d }' 2>/dev/null || \
            awk -v d="$dc" -v m="$mc" 'BEGIN { printf "%d", (m * 100.0) / d }' 2>/dev/null || printf '%s' '')"
-    if [[ "$pct" =~ ^[0-9]+$ ]]; then
-      if [ "$pct" -ge 80 ]; then printf '%s' 'good'
-      elif [ "$pct" -ge 60 ]; then printf '%s' 'fair'
-      else printf '%s' 'service_recommended'
+    if [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -le 200 ] 2>/dev/null; then
+      if [ "$pct" -ge 80 ]; then printf '%s %s' "$pct" 'high_estimate'
+      elif [ "$pct" -ge 60 ]; then printf '%s %s' "$pct" 'moderate_estimate'
+      else printf '%s %s' "$pct" 'low_estimate'
       fi
       return 0
     fi
   fi
-  printf '%s' 'unavailable'
+  printf '%s %s' 'unavailable' 'unavailable'
 }
 
 ai_readiness_tier() {
@@ -295,13 +297,20 @@ check_safe_category_path() {
 
 measure_dir_kib_bounded() {
   # Uses native du -P -x -s -k (no symlink follow, no volume crossing).
+  # Note: check-then-du is not race-proof (TOCTOU), and the entry cap does not
+  # bound wall-clock duration on slow filesystems.
   # Emits "<status> <kib_or_unavailable>".
-  local target="$1" entry_count du_out du_rc kib
-  # Bound entry traversal before du so huge trees cannot stall an 8 GB Mac.
+  local target="$1" entry_count find_rc du_out du_rc kib find_incomplete=0
   if [ -x /usr/bin/find ]; then
-    entry_count="$(/usr/bin/find -P "$target" -xdev -print 2>/dev/null | /usr/bin/head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | /usr/bin/wc -l 2>/dev/null | /usr/bin/tr -d ' ' 2>/dev/null || printf '%s' '0')"
+    entry_count="$(/usr/bin/find -P "$target" -xdev -print 2>/dev/null | /usr/bin/head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | /usr/bin/wc -l 2>/dev/null | /usr/bin/tr -d ' ' 2>/dev/null; exit "${PIPESTATUS[0]:-0}")"
+    find_rc=$?
   else
-    entry_count="$(find -P "$target" -xdev -print 2>/dev/null | head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | wc -l 2>/dev/null | tr -d ' ' 2>/dev/null || printf '%s' '0')"
+    entry_count="$(find -P "$target" -xdev -print 2>/dev/null | head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | wc -l 2>/dev/null | tr -d ' ' 2>/dev/null; exit "${PIPESTATUS[0]:-0}")"
+    find_rc=$?
+  fi
+  # SIGPIPE (141) is expected when head closes the pipe at CLEANUP_MAX_ENTRIES + 1.
+  if [ "$find_rc" -ne 0 ] && [ "$find_rc" -ne 141 ]; then
+    find_incomplete=1
   fi
   if [[ "$entry_count" =~ ^[0-9]+$ ]] && [ "$entry_count" -gt "$CLEANUP_MAX_ENTRIES" ]; then
     printf '%s' 'skipped_bound_exceeded unavailable'
@@ -316,7 +325,7 @@ measure_dir_kib_bounded() {
   kib="$(printf '%s\n' "$du_out" | /usr/bin/awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' 2>/dev/null || \
          printf '%s\n' "$du_out" | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' 2>/dev/null || true)"
   kib="$(sanitize_uint "$kib")"
-  if [ "$du_rc" -ne 0 ]; then
+  if [ "$du_rc" -ne 0 ] || [ "$find_incomplete" -eq 1 ]; then
     printf 'partial %s' "$kib"
   elif [ "$kib" = "unavailable" ]; then
     printf '%s' 'unavailable unavailable'
@@ -433,11 +442,15 @@ EOF
     batt_design="$(sanitize_uint "$batt_design")"
     batt_max="$(sanitize_uint "$batt_max")"
   fi
+  batt_ratio_pct="unavailable"
   if [ "$batt_installed" = "no" ]; then
     batt_condition="not_present"
     batt_cycles="unavailable"
   else
-    batt_condition="$(estimate_battery_condition "$batt_design" "$batt_max")"
+    local batt_est
+    batt_est="$(estimate_battery_capacity_ratio "$batt_design" "$batt_max")"
+    batt_ratio_pct="${batt_est%% *}"
+    batt_condition="${batt_est##* }"
   fi
 
   if [ "$share" -eq 1 ]; then
@@ -460,7 +473,8 @@ EOF
     emit_kv 'battery_power_source' "$batt_source"
     emit_kv 'battery_charging_state' "$batt_charging"
     emit_kv 'battery_cycle_count' "$batt_cycles"
-    emit_kv 'battery_condition_estimate' "$batt_condition"
+    emit_kv 'battery_capacity_ratio_pct' "$batt_ratio_pct"
+    emit_kv 'battery_capacity_estimate' "$batt_condition"
   else
     section 'System'
     printf 'macOS: %s\n' "$os_ver"
@@ -490,7 +504,7 @@ EOF
     else
       printf 'Charge: %s (note: charge level is not battery health)\n' "$batt_pct"
       printf 'Power source: %s | State: %s\n' "$batt_source" "$batt_charging"
-      printf 'Cycle count: %s | Condition estimate (capacity ratio): %s\n' "$batt_cycles" "$batt_condition"
+      printf 'Cycle count: %s | Capacity ratio estimate: %s%% (%s; not Apple service diagnosis)\n' "$batt_cycles" "$batt_ratio_pct" "$batt_condition"
     fi
   fi
 
@@ -670,13 +684,29 @@ EOF
   fi
 }
 
+_restore_network_traps() {
+  local prev_int="$1" prev_term="$2"
+  if [ -n "$prev_int" ]; then
+    eval "$prev_int"
+  else
+    trap - INT
+  fi
+  if [ -n "$prev_term" ]; then
+    eval "$prev_term"
+  else
+    trap - TERM
+  fi
+}
+
 run_network_section() {
   local share="$1"
   local run_nq="${2:-0}"
   local gw_raw gateway gw_res ext_a_res ext_b_res gw_status ext_a_status ext_b_status interp nq_status
+  local prev_int_trap prev_term_trap
 
-  # Handle interrupt cleanly without leaving stray output or changing settings.
-  trap 'printf "\nNetwork diagnostics interrupted.\n" >&2; return 130' INT TERM
+  prev_int_trap="$(trap -p INT)"
+  prev_term_trap="$(trap -p TERM)"
+  trap '_restore_network_traps "$prev_int_trap" "$prev_term_trap"; printf "\nNetwork diagnostics interrupted.\n" >&2; return 130' INT TERM
 
   gw_raw="$(run_net_cmd /sbin/route -n get -inet default 2>/dev/null || true)"
   gateway="$(printf '%s\n' "$gw_raw" | /usr/bin/awk '/gateway:/ {print $2; exit}' 2>/dev/null || \
@@ -759,7 +789,7 @@ run_network_section() {
     fi
   fi
 
-  trap - INT TERM
+  _restore_network_traps "$prev_int_trap" "$prev_term_trap"
 }
 
 main() {
