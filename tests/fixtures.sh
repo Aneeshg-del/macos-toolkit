@@ -236,5 +236,75 @@ assert_contains "weird pressure unavailable" "memory_pressure_level: unavailable
 assert_contains "weird swap total unavailable" "swap_total_mib: unavailable" "$out_weird"
 assert_contains "weird battery condition unavailable" "battery_condition_estimate: unavailable" "$out_weird"
 
+# 11. Issue #3: Bounded read-only cleanup preview on synthetic home tree
+syn_home="$FIXTURE_TMP/syn_home"
+ext_dir="$FIXTURE_TMP/external_secret"
+mkdir -p "$syn_home/Library/Caches/Homebrew" "$syn_home/Library/Logs" "$syn_home/.npm" "$ext_dir"
+# Synthetic payload (~64 KiB) + special filename with spaces/newline
+dd if=/dev/zero of="$syn_home/Library/Caches/Homebrew/blob.bin" bs=1024 count=64 >/dev/null 2>&1
+printf 'special\n' > "$syn_home/Library/Logs/space name"$'\n'"line.log"
+# External directory target symlink escape (MUST be skipped!)
+printf 'SECRET_EXT\n' > "$ext_dir/secret.txt"
+ln -s "$ext_dir" "$syn_home/Library/Caches/pip"
+# Non-directory where directory expected (MUST be skipped_not_dir!)
+printf 'not a dir\n' > "$syn_home/.npm/_cacache"
+# Unreadable subdirectory inside xcode_derived_data (skip chmod assertion if running as root)
+mkdir -p "$syn_home/Library/Developer/Xcode/DerivedData/locked"
+printf 'x\n' > "$syn_home/Library/Developer/Xcode/DerivedData/locked/item"
+before_snap="$(find -P "$syn_home" -print | sort)"
+reset_spy
+# Call real run_cmd for du inside cleanup preview only; restore mock afterwards.
+run_cmd() {
+  case "$1" in
+    /usr/bin/du|du) "$@" ;;
+    /usr/bin/uname) if [ "${2:-}" = "-s" ]; then printf '%s\n' "Darwin"; else printf '%s\n' "arm64"; fi ;;
+    *) return 1 ;;
+  esac
+}
+out_cp="$(run_cleanup_preview 1 "$syn_home")"
+assert_eq "cleanup preview makes 0 network calls" "0" "$(net_call_count)"
+assert_contains "cleanup user_caches ok" "cleanup_user_caches_status: ok" "$out_cp"
+assert_contains "cleanup user_logs ok" "cleanup_user_logs_status: ok" "$out_cp"
+assert_contains "cleanup homebrew_cache subset note" "cleanup_homebrew_cache_note: subset_of_user_caches" "$out_cp"
+assert_contains "cleanup pip symlink skipped" "cleanup_pip_cache_status: skipped_symlink" "$out_cp"
+assert_contains "cleanup npm not dir skipped" "cleanup_npm_cache_status: skipped_not_dir" "$out_cp"
+assert_contains "cleanup xcode_archives missing" "cleanup_xcode_archives_status: missing" "$out_cp"
+assert_not_contains "cleanup --share hides syn_home path" "$syn_home" "$out_cp"
+assert_not_contains "cleanup --share hides special filename" "space name" "$out_cp"
+assert_not_contains "cleanup --share hides external target" "external_secret" "$out_cp"
+assert_not_contains "cleanup emits no rm directive" "rm -" "$out_cp"
+hb_kib="$(printf '%s\n' "$out_cp" | awk -F': ' '/^cleanup_homebrew_cache_kib:/ {print $2}')"
+if [[ "$hb_kib" =~ ^[0-9]+$ ]] && [ "$hb_kib" -ge 64 ] && [ "$hb_kib" -le 128 ]; then
+  ok "cleanup homebrew size within expected KiB bounds ($hb_kib)"
+else
+  fail "cleanup homebrew size out of bounds ($hb_kib)"
+fi
+# Test unreadable subdirectory yields partial status when non-root
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 000 "$syn_home/Library/Developer/Xcode/DerivedData/locked"
+  out_partial="$(run_cleanup_preview 1 "$syn_home")"
+  chmod 755 "$syn_home/Library/Developer/Xcode/DerivedData/locked"
+  assert_contains "cleanup unreadable dir yields partial" "cleanup_xcode_derived_data_status: partial" "$out_partial"
+fi
+# Test symlinked base home refused
+ln -s "$syn_home" "$FIXTURE_TMP/home_link"
+out_link="$(run_cleanup_preview 1 "$FIXTURE_TMP/home_link")"
+assert_contains "cleanup symlinked home refused" "cleanup_preview_status: home_unavailable_or_symlink" "$out_link"
+# Test bounded entry cap triggers skipped_bound_exceeded
+OLD_CAP="$CLEANUP_MAX_ENTRIES"
+CLEANUP_MAX_ENTRIES=1
+out_bound="$(run_cleanup_preview 1 "$syn_home")"
+CLEANUP_MAX_ENTRIES="$OLD_CAP"
+assert_contains "cleanup entry bound enforced" "cleanup_user_caches_status: skipped_bound_exceeded" "$out_bound"
+# Verify before/after synthetic tree contents completely unchanged
+after_snap="$(find -P "$syn_home" -print | sort)"
+assert_eq "cleanup preview leaves fixture tree unchanged" "$before_snap" "$after_snap"
+# Verify --help documents preview-only cleanup
+if bash "$script" --help | grep -q 'never deletes'; then
+  ok "--help notes preview-only cleanup"
+else
+  fail "--help missing preview-only note"
+fi
+
 printf '\nFixture summary: %d passed, %d failed\n' "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]

@@ -17,14 +17,15 @@ run_net_cmd() {
 
 usage() {
   printf '%s\n' \
-    'Usage: mac-check [--share] [--ai-readiness] [--network] [--help]' \
+    'Usage: mac-check [--share] [--ai-readiness] [--cleanup-preview] [--network] [--help]' \
     '' \
     'Read-only diagnostics. No deletions, setting changes, sudo, or telemetry.' \
-    '  (default)       Local macOS health report (no network requests).' \
-    '  --share         Emit allowlisted, privacy-filtered output (stdout only; no uploads).' \
-    '  --ai-readiness  Include conservative local model memory-budget guidance (no downloads).' \
-    '  --network       Opt in to gateway, 1.1.1.1, 8.8.8.8 pings and optional networkQuality.' \
-    '  --help, -h      Show this help message and exit 0.'
+    '  (default)          Local macOS health report (no network requests).' \
+    '  --share            Emit allowlisted, privacy-filtered output (stdout only; no uploads).' \
+    '  --ai-readiness     Include conservative local model memory-budget guidance (no downloads).' \
+    '  --cleanup-preview  Preview-only observed sizes for allowlisted user caches (never deletes).' \
+    '  --network          Opt in to gateway, 1.1.1.1, 8.8.8.8 pings and optional networkQuality.' \
+    '  --help, -h         Show this help message and exit 0.'
 }
 
 # Strict allowlist helpers so raw stderr, serials, hostnames, UUIDs, IPs or paths never leak in --share.
@@ -237,10 +238,144 @@ parse_battery_pct() {
     awk 'match($0, /[0-9]+%/) {print substr($0, RSTART, RLENGTH); exit}' 2>/dev/null || true
 }
 
+# Bounded, read-only cache preview allowlist (never deletes, moves, or writes).
+# Format: "<category_id>|<relative_path>|<note>"
+CLEANUP_ALLOWLIST="user_caches|Library/Caches|general_caches
+user_logs|Library/Logs|diagnostic_logs
+xcode_derived_data|Library/Developer/Xcode/DerivedData|optional_dev_cache
+xcode_archives|Library/Developer/Xcode/Archives|review_only_archives
+homebrew_cache|Library/Caches/Homebrew|subset_of_user_caches
+pip_cache|Library/Caches/pip|subset_of_user_caches
+npm_cache|.npm/_cacache|optional_dev_cache"
+
+CLEANUP_MAX_ENTRIES=50000
+
+kib_to_mib() {
+  local k="${1:-}"
+  if [[ "$k" =~ ^[0-9]+$ ]]; then
+    /usr/bin/awk -v v="$k" 'BEGIN { printf "%.1f", v / 1024.0 }' 2>/dev/null || \
+      awk -v v="$k" 'BEGIN { printf "%.1f", v / 1024.0 }' 2>/dev/null || printf '%s' 'unavailable'
+  else
+    printf '%s' 'unavailable'
+  fi
+}
+
+check_safe_category_path() {
+  # Verifies base_home and every component of rel_path without following symlinks.
+  # Prints status: ok | missing | skipped_symlink | skipped_not_dir
+  local base_home="$1" rel_path="$2" cur part old_ifs
+  if [ -z "$base_home" ] || [ -L "$base_home" ] || [ ! -d "$base_home" ]; then
+    printf '%s' 'skipped_symlink'
+    return 0
+  fi
+  cur="$base_home"
+  old_ifs="$IFS"
+  IFS='/'
+  for part in $rel_path; do
+    IFS="$old_ifs"
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      printf '%s' 'skipped_symlink'
+      return 0
+    fi
+    if [ ! -e "$cur" ]; then
+      printf '%s' 'missing'
+      return 0
+    fi
+    if [ ! -d "$cur" ]; then
+      printf '%s' 'skipped_not_dir'
+      return 0
+    fi
+    IFS='/'
+  done
+  IFS="$old_ifs"
+  printf '%s' 'ok'
+}
+
+measure_dir_kib_bounded() {
+  # Uses native du -P -x -s -k (no symlink follow, no volume crossing).
+  # Emits "<status> <kib_or_unavailable>".
+  local target="$1" entry_count du_out du_rc kib
+  # Bound entry traversal before du so huge trees cannot stall an 8 GB Mac.
+  if [ -x /usr/bin/find ]; then
+    entry_count="$(/usr/bin/find -P "$target" -xdev -print 2>/dev/null | /usr/bin/head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | /usr/bin/wc -l 2>/dev/null | /usr/bin/tr -d ' ' 2>/dev/null || printf '%s' '0')"
+  else
+    entry_count="$(find -P "$target" -xdev -print 2>/dev/null | head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | wc -l 2>/dev/null | tr -d ' ' 2>/dev/null || printf '%s' '0')"
+  fi
+  if [[ "$entry_count" =~ ^[0-9]+$ ]] && [ "$entry_count" -gt "$CLEANUP_MAX_ENTRIES" ]; then
+    printf '%s' 'skipped_bound_exceeded unavailable'
+    return 0
+  fi
+  du_rc=0
+  if [ -x /usr/bin/du ]; then
+    du_out="$(run_cmd /usr/bin/du -P -x -s -k "$target" 2>/dev/null)" || du_rc=$?
+  else
+    du_out="$(run_cmd du -P -x -s -k "$target" 2>/dev/null)" || du_rc=$?
+  fi
+  kib="$(printf '%s\n' "$du_out" | /usr/bin/awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' 2>/dev/null || \
+         printf '%s\n' "$du_out" | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' 2>/dev/null || true)"
+  kib="$(sanitize_uint "$kib")"
+  if [ "$du_rc" -ne 0 ]; then
+    printf 'partial %s' "$kib"
+  elif [ "$kib" = "unavailable" ]; then
+    printf '%s' 'unavailable unavailable'
+  else
+    printf 'ok %s' "$kib"
+  fi
+}
+
+run_cleanup_preview() {
+  local share="$1"
+  local base_home="${2:-${HOME:-}}"
+  local line cat_id rel_path note path_status measured status kib mib
+
+  if [ "$share" -eq 0 ]; then
+    section 'Cleanup candidate preview (READ-ONLY — never deletes)'
+    printf '%s\n' 'Observed disk usage only — not guaranteed reclaimable bytes. APFS clones, shared blocks, and hard links affect actual savings.'
+    printf '%s\n' 'Review manually; no deletion commands are executed or emitted. Categories marked subset_of_user_caches overlap user_caches.'
+  else
+    emit_kv 'cleanup_preview_mode' 'read_only_observed_usage'
+    emit_kv 'cleanup_preview_caveat' 'not_guaranteed_reclaimable_review_manually'
+  fi
+
+  if [ -z "$base_home" ] || [ -L "$base_home" ] || [ ! -d "$base_home" ]; then
+    if [ "$share" -eq 1 ]; then
+      emit_kv 'cleanup_preview_status' 'home_unavailable_or_symlink'
+    else
+      printf '%s\n' 'Cleanup preview skipped: home directory unavailable or symlinked.'
+    fi
+    return 0
+  fi
+
+  while IFS='|' read -r cat_id rel_path note; do
+    [ -z "$cat_id" ] && continue
+    path_status="$(check_safe_category_path "$base_home" "$rel_path")"
+    if [ "$path_status" = "ok" ]; then
+      measured="$(measure_dir_kib_bounded "$base_home/$rel_path")"
+      status="${measured%% *}"
+      kib="${measured##* }"
+    else
+      status="$path_status"
+      kib="unavailable"
+    fi
+    mib="$(kib_to_mib "$kib")"
+    if [ "$share" -eq 1 ]; then
+      emit_kv "cleanup_${cat_id}_status" "$status"
+      emit_kv "cleanup_${cat_id}_kib" "$kib"
+      emit_kv "cleanup_${cat_id}_note" "$note"
+    else
+      printf '%-20s status=%-22s observed_kib=%-12s observed_mib=%-10s (%s)\n' "$cat_id" "$status" "$kib" "$mib" "$note"
+    fi
+  done <<EOF
+$CLEANUP_ALLOWLIST
+EOF
+}
+
 collect_report() {
   local share="$1"
   local network="$2"
   local ai_readiness="${3:-0}"
+  local cleanup_preview="${4:-0}"
   local os_ver arch mem_bytes mem_gib volume df_raw storage_pair total_kib avail_kib total_gib avail_gib
   local pressure_raw pressure_level swap_raw swap_pair swap_total_mib swap_used_mib
   local batt_raw batt_pct batt_state_pair batt_source batt_charging ioreg_raw batt_fields
@@ -387,6 +522,10 @@ EOF
     fi
   fi
 
+  if [ "$cleanup_preview" -eq 1 ]; then
+    run_cleanup_preview "$share"
+  fi
+
   if [ "$network" -eq 1 ]; then
     run_network_section "$share"
   fi
@@ -450,6 +589,7 @@ main() {
   local share=0
   local network=0
   local ai_readiness=0
+  local cleanup_preview=0
   local seen_help=0
   local arg
 
@@ -459,6 +599,7 @@ main() {
       --share) share=1 ;;
       --network) network=1 ;;
       --ai-readiness) ai_readiness=1 ;;
+      --cleanup-preview) cleanup_preview=1 ;;
       *) usage >&2; return 2 ;;
     esac
   done
@@ -477,7 +618,7 @@ main() {
     return 1
   fi
 
-  collect_report "$share" "$network" "$ai_readiness"
+  collect_report "$share" "$network" "$ai_readiness" "$cleanup_preview"
   return 0
 }
 

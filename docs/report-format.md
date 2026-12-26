@@ -43,4 +43,14 @@ Excluded by design:
 | `report_status` | `complete` | — |
 | `redaction_note` | Explicit caveat on externally appended text | — |
 
-Optional sections (`--network`, etc.) add allowlisted keys documented alongside their respective flags.
+Optional sections (`--cleanup-preview`, `--network`, etc.) add allowlisted keys documented alongside their respective flags. See [cleanup-preview.md](cleanup-preview.md).
+
+## Cleanup preview fields (with `--cleanup-preview`)
+
+| Key | Description |
+|---|---|
+| `cleanup_preview_mode` | `read_only_observed_usage` |
+| `cleanup_preview_caveat` | `not_guaranteed_reclaimable_review_manually` |
+| `cleanup_<category>_status` | `ok`, `missing`, `skipped_symlink`, `skipped_not_dir`, `skipped_bound_exceeded`, `partial`, or `unavailable` |
+| `cleanup_<category>_kib` | Observed size in KiB or `unavailable` |
+| `cleanup_<category>_note` | Fixed overlap/category note (no filenames or paths) |
