@@ -1,8 +1,22 @@
-name: Smoke checks
-on: [push, pull_request, workflow_dispatch]
+name: Diagnostics checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  linux-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash -n bin/mac-check
+      - run: bash tests/smoke.sh
+      - run: bash tests/fixtures.sh
   macos:
     runs-on: macos-latest
     timeout-minutes: 10
@@ -11,3 +25,4 @@ jobs:
         with:
           persist-credentials: false
       - run: bash tests/smoke.sh
+      - run: bash tests/fixtures.sh

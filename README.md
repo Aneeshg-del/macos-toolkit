@@ -9,18 +9,22 @@ A small collection of read-only Mac troubleshooting and productivity workflows, 
 Download or clone the repository, open Terminal in its folder, and run:
 
 ```sh
-./bin/mac-check
+./bin/mac-check                    # Local health report (no network)
+./bin/mac-check --share            # Allowlisted, privacy-filtered stdout report
+./bin/mac-check --ai-readiness     # Adds conservative local model RAM guidance
+./bin/mac-check --cleanup-preview  # Read-only cache size preview (never deletes)
 ```
 
-The default report shows the macOS version and architecture, available filesystem space, physical memory, virtual memory counters, and battery percentage where available. It does not transmit anything, modify settings, remove files, read personal documents or collect serial numbers.
+The default report shows the macOS version and architecture, total/available filesystem space (GiB and KiB), physical memory, memory pressure level, swap usage, virtual memory counters, and battery details where available. It does not transmit anything, modify settings, remove files, read personal documents, or collect serial numbers. See [report format](docs/report-format.md) and [cleanup preview](docs/cleanup-preview.md).
 
-For a connection problem, opt into network testing:
+For a connection problem, opt into bounded network testing:
 
 ```sh
-./bin/mac-check --network
+./bin/mac-check --network                    # 4 bounded ICMP pings per target (no DNS)
+./bin/mac-check --network --network-quality  # Also runs Apple networkQuality -s
 ```
 
-This additionally checks a detected IPv4 default gateway, pings Cloudflare (1.1.1.1) and Google (8.8.8.8), and runs Apple's networkQuality test if available. Network mode sends diagnostic traffic and may consume data. Failure to receive ICMP replies is not by itself evidence that the internet is down. Compare repeated measurements and run the test without VPN when appropriate. Review any output before sharing it.
+`--network` checks a detected IPv4 default gateway, Cloudflare (`1.1.1.1`), and Google (`8.8.8.8`) with `-n` (no DNS), `-W 1000`, and `-t 8`. `--network-quality` requires `--network` because Apple's `networkQuality` has no portable timeout flag and can take 30–60 s and substantial data. Failure to receive ICMP replies is not by itself evidence of an ISP outage. See [network diagnostics](docs/network-diagnostics.md). Review any output before sharing it.
 
 ## Practical Mac productivity workflows
 
@@ -30,7 +34,7 @@ See [tool selection and precautions](docs/productivity.md) for the original main
 
 Target: macOS 14 or later, Apple Silicon and Intel. Uses /bin/bash (including Apple's Bash 3.2) and system commands. Not an automatic cleaner or repair tool. Unavailable optional commands are skipped or reported.
 
-Run `bash tests/smoke.sh` to check syntax, help, and argument handling. On macOS it also runs the read-only health report. Network tests are opt-in. Hosted CI runs the smoke checks on macOS; it does not perform the opt-in network probes.
+Run `bash tests/smoke.sh` and `bash tests/fixtures.sh` to check Bash 3.2 syntax, CLI flags, privacy invariants, read-only cache preview bounds, and mocked network parsing. Hosted CI runs both scripts on Linux and macOS without live network probes.
 
 ## Contributing
 

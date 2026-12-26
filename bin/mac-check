@@ -1,61 +1,844 @@
 #!/bin/bash
-# Read-only diagnostics; no personal documents, cleanup, or configuration writes.
+# Read-only macOS diagnostics; no personal documents, cleanup, or configuration writes.
+# Compatible with Apple's /bin/bash (Bash 3.2) on macOS 14+ (Apple Silicon and Intel).
 set -u
 
-usage() {
-  printf '%s\n' 'Usage: mac-check [--network | --help]' \
-    'Default: local macOS health report (no network requests).' \
-    '--network: also ping the gateway, 1.1.1.1 and 8.8.8.8 and run networkQuality.'
+SCHEMA_VERSION="2"
+TOOL_NAME="mac-check"
+
+# Hardcoded trusted system binary paths. Never overridden from environment in normal execution.
+run_cmd() {
+  "$@"
 }
 
-if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
-network=0
-case "${1:-}" in
-  "") ;;
-  --help|-h) usage; exit 0 ;;
-  --network) network=1 ;;
-  *) usage >&2; exit 2 ;;
-esac
-if [ "$(uname -s)" != Darwin ]; then
-  printf '%s\n' 'This diagnostic tool requires macOS.' >&2
-  exit 1
-fi
+run_net_cmd() {
+  "$@"
+}
 
-section() { printf '\n=== %s ===\n' "$1"; }
-section 'System'
-printf 'macOS: '; /usr/bin/sw_vers -productVersion
-printf 'Architecture: '; /usr/bin/uname -m
-printf 'Physical memory (bytes): '; /usr/sbin/sysctl -n hw.memsize 2>/dev/null || printf '%s\n' 'Unavailable in this environment.'
-section 'Storage'
-# The Data volume is normally where user files and apps consume disk space.
-volume=/
-[ ! -d /System/Volumes/Data ] || volume=/System/Volumes/Data
-/bin/df -h "$volume"
-section 'Memory counters'
-/usr/bin/vm_stat | /usr/bin/head -n 14
-section 'Battery'
-battery=$(/usr/bin/pmset -g batt 2>/dev/null | /usr/bin/awk 'match($0, /[0-9]+%/) {print substr($0, RSTART, RLENGTH); exit}')
-if [ -n "$battery" ]; then printf 'Charge: %s\n' "$battery"; else printf '%s\n' 'Battery unavailable (e.g. desktop Mac).'; fi
+usage() {
+  printf '%s\n' \
+    'Usage: mac-check [--share] [--ai-readiness] [--cleanup-preview] [--network [--network-quality]] [--help]' \
+    '' \
+    'Read-only diagnostics. No deletions, setting changes, sudo, or telemetry.' \
+    '  (default)          Local macOS health report (no network requests).' \
+    '  --share            Emit allowlisted, privacy-filtered output (stdout only; no uploads).' \
+    '  --ai-readiness     Include conservative local model memory-budget guidance (no downloads).' \
+    '  --cleanup-preview  Preview-only observed sizes for allowlisted user caches (never deletes).' \
+    '  --network          Opt in to bounded ICMP pings (IPv4 gateway, 1.1.1.1, 8.8.8.8; no DNS).' \
+    '  --network-quality  Also run Apple networkQuality -s (requires --network; higher time/data cost).' \
+    '  --help, -h         Show this help message and exit 0.'
+}
 
-if [ "$network" -eq 1 ]; then
-  section 'Network diagnostics (opt-in)'
-  printf '%s\n' 'These probes send network traffic. ICMP may be blocked.'
-  gateway=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/gateway:/ {print $2; exit}')
-  if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    printf '\n%s\n' 'Default IPv4 gateway:'
-    /sbin/ping -c 5 -W 1000 "$gateway" || printf '%s\n' 'Gateway probe incomplete.'
+# Strict allowlist helpers so raw stderr, serials, hostnames, UUIDs, IPs or paths never leak in --share.
+sanitize_uint() {
+  case "${1:-}" in
+    ""|*[!0-9]*) printf '%s' 'unavailable' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+sanitize_version() {
+  local v="${1:-}"
+  if [[ "$v" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+    printf '%s' "$v"
   else
-    printf '%s\n' 'No IPv4 gateway found; skipping gateway ping.'
+    printf '%s' 'unavailable'
   fi
-  for target in 1.1.1.1 8.8.8.8; do
-    printf '\nTarget: %s\n' "$target"
-    /sbin/ping -c 5 -W 1000 "$target" || printf '%s\n' 'Probe incomplete.'
+}
+
+sanitize_arch() {
+  case "${1:-}" in
+    arm64|x86_64|i386) printf '%s' "$1" ;;
+    *) printf '%s' 'unavailable' ;;
+  esac
+}
+
+sanitize_pct() {
+  local v="${1:-}"
+  if [[ "$v" =~ ^[0-9]{1,3}%$ ]]; then
+    local n="${v%\%}"
+    if [ "$n" -le 100 ] 2>/dev/null; then
+      printf '%s' "$v"
+      return 0
+    fi
+  fi
+  printf '%s' 'unavailable'
+}
+
+sanitize_num() {
+  local v="${1:-}"
+  if [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    printf '%s' "$v"
+  else
+    printf '%s' 'unavailable'
+  fi
+}
+
+kib_to_gib() {
+  local k="${1:-}"
+  if [[ "$k" =~ ^[0-9]+$ ]]; then
+    /usr/bin/awk -v v="$k" 'BEGIN { printf "%.1f", v / 1048576.0 }' 2>/dev/null || \
+      awk -v v="$k" 'BEGIN { printf "%.1f", v / 1048576.0 }' 2>/dev/null || printf '%s' 'unavailable'
+  else
+    printf '%s' 'unavailable'
+  fi
+}
+
+bytes_to_gib() {
+  local b="${1:-}"
+  if [[ "$b" =~ ^[0-9]+$ ]]; then
+    /usr/bin/awk -v v="$b" 'BEGIN { printf "%.1f", v / 1073741824.0 }' 2>/dev/null || \
+      awk -v v="$b" 'BEGIN { printf "%.1f", v / 1073741824.0 }' 2>/dev/null || printf '%s' 'unavailable'
+  else
+    printf '%s' 'unavailable'
+  fi
+}
+
+parse_memory_pressure_level() {
+  case "${1:-}" in
+    1) printf '%s' 'normal' ;;
+    2) printf '%s' 'warn' ;;
+    4) printf '%s' 'critical' ;;
+    *) printf '%s' 'unavailable' ;;
+  esac
+}
+
+parse_swapusage() {
+  # Reads `sysctl -n vm.swapusage` output; emits "<total_mib> <used_mib>" or empty.
+  /usr/bin/awk '{
+    t=""; u="";
+    for (i=1; i<=NF; i++) {
+      if ($i=="total" && $(i+1)=="=") { t=$(i+2); gsub(/M$/, "", t); }
+      if ($i=="used" && $(i+1)=="=") { u=$(i+2); gsub(/M$/, "", u); }
+    }
+    if (t ~ /^[0-9]+(\.[0-9]+)?$/ && u ~ /^[0-9]+(\.[0-9]+)?$/) print t, u;
+  }' 2>/dev/null || \
+  awk '{
+    t=""; u="";
+    for (i=1; i<=NF; i++) {
+      if ($i=="total" && $(i+1)=="=") { t=$(i+2); gsub(/M$/, "", t); }
+      if ($i=="used" && $(i+1)=="=") { u=$(i+2); gsub(/M$/, "", u); }
+    }
+    if (t ~ /^[0-9]+(\.[0-9]+)?$/ && u ~ /^[0-9]+(\.[0-9]+)?$/) print t, u;
+  }' 2>/dev/null || true
+}
+
+parse_battery_state() {
+  # Reads `pmset -g batt` output; emits "<power_source> <charging_state>".
+  local raw="${1:-}"
+  local src="unknown" st="unavailable"
+  case "$raw" in
+    *"'AC Power'"*) src="ac" ;;
+    *"'Battery Power'"*) src="battery" ;;
+  esac
+  case "$raw" in
+    *"discharging"*) st="discharging" ;;
+    *"not charging"*) st="not_charging" ;;
+    *"charged"*) st="charged" ;;
+    *"charging"*) st="charging" ;;
+  esac
+  printf '%s %s' "$src" "$st"
+}
+
+parse_ioreg_battery_fields() {
+  # Extracts ONLY CycleCount, DesignCapacity, and Max/Nominal capacity integers; never dumps raw ioreg.
+  /usr/bin/awk -F= '
+    /^[[:space:]]*"CycleCount"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="") cc=v; }
+    /^[[:space:]]*"DesignCapacity"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="") dc=v; }
+    /^[[:space:]]*"AppleRawMaxCapacity"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="") mc=v; }
+    /^[[:space:]]*"NominalChargeCapacity"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="" && nc=="") nc=v; }
+    /^[[:space:]]*"BatteryInstalled"[[:space:]]*=/ {
+      if ($2 ~ /No/) inst="no"; else if ($2 ~ /Yes/) inst="yes";
+    }
+    END {
+      if (inst=="") inst="unknown";
+      if (mc=="") mc=nc;
+      if (cc=="") cc="unavailable";
+      if (dc=="") dc="unavailable";
+      if (mc=="") mc="unavailable";
+      print inst, cc, dc, mc;
+    }
+  ' 2>/dev/null || \
+  awk -F= '
+    /^[[:space:]]*"CycleCount"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="") cc=v; }
+    /^[[:space:]]*"DesignCapacity"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="") dc=v; }
+    /^[[:space:]]*"AppleRawMaxCapacity"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="") mc=v; }
+    /^[[:space:]]*"NominalChargeCapacity"[[:space:]]*=/ { v=$2; gsub(/[^0-9]/, "", v); if (v!="" && nc=="") nc=v; }
+    /^[[:space:]]*"BatteryInstalled"[[:space:]]*=/ {
+      if ($2 ~ /No/) inst="no"; else if ($2 ~ /Yes/) inst="yes";
+    }
+    END {
+      if (inst=="") inst="unknown";
+      if (mc=="") mc=nc;
+      if (cc=="") cc="unavailable";
+      if (dc=="") dc="unavailable";
+      if (mc=="") mc="unavailable";
+      print inst, cc, dc, mc;
+    }
+  ' 2>/dev/null || true
+}
+
+estimate_battery_capacity_ratio() {
+  # Returns "<ratio_pct> <label>" where label is neutral estimate terminology,
+  # NOT Apple's service diagnosis. Rejects zero/missing/grossly mismatched (>200%) fields.
+  local dc="${1:-}" mc="${2:-}"
+  if [[ "$dc" =~ ^[0-9]+$ ]] && [[ "$mc" =~ ^[0-9]+$ ]] && [ "$dc" -gt 0 ] 2>/dev/null; then
+    local pct
+    pct="$(/usr/bin/awk -v d="$dc" -v m="$mc" 'BEGIN { printf "%d", (m * 100.0) / d }' 2>/dev/null || \
+           awk -v d="$dc" -v m="$mc" 'BEGIN { printf "%d", (m * 100.0) / d }' 2>/dev/null || printf '%s' '')"
+    if [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -le 200 ] 2>/dev/null; then
+      if [ "$pct" -ge 80 ]; then printf '%s %s' "$pct" 'high_estimate'
+      elif [ "$pct" -ge 60 ]; then printf '%s %s' "$pct" 'moderate_estimate'
+      else printf '%s %s' "$pct" 'low_estimate'
+      fi
+      return 0
+    fi
+  fi
+  printf '%s %s' 'unavailable' 'unavailable'
+}
+
+ai_readiness_tier() {
+  local mem_bytes="${1:-}"
+  if ! [[ "$mem_bytes" =~ ^[0-9]+$ ]]; then
+    printf '%s' 'unavailable'
+    return 0
+  fi
+  local ram_gib_int
+  ram_gib_int="$(/usr/bin/awk -v b="$mem_bytes" 'BEGIN { printf "%d", (b / 1073741824.0) + 0.5 }' 2>/dev/null || \
+                 awk -v b="$mem_bytes" 'BEGIN { printf "%d", (b / 1073741824.0) + 0.5 }' 2>/dev/null || printf '%s' '')"
+  if ! [[ "$ram_gib_int" =~ ^[0-9]+$ ]]; then
+    printf '%s' 'unavailable'
+    return 0
+  fi
+  if [ "$ram_gib_int" -le 8 ]; then
+    printf '%s' 'constrained_8gb_small_quantized_1b_4b'
+  elif [ "$ram_gib_int" -le 16 ]; then
+    printf '%s' 'moderate_16gb_quantized_7b_8b'
+  elif [ "$ram_gib_int" -le 32 ]; then
+    printf '%s' 'comfortable_24_32gb_quantized_14b'
+  else
+    printf '%s' 'headroom_36gb_plus_larger_quantized'
+  fi
+}
+
+section() {
+  printf '\n=== %s ===\n' "$1"
+}
+
+emit_kv() {
+  printf '%s: %s\n' "$1" "$2"
+}
+
+parse_storage_df_k() {
+  # Reads `df -k` output on stdin; emits "<total_kib> <avail_kib>" or empty on failure.
+  /usr/bin/awk 'NR==2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {print $2, $4; exit}' 2>/dev/null || \
+    awk 'NR==2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {print $2, $4; exit}' 2>/dev/null || true
+}
+
+parse_battery_pct() {
+  # Reads `pmset -g batt` output on stdin; emits "<N>%" or empty if absent.
+  /usr/bin/awk 'match($0, /[0-9]+%/) {print substr($0, RSTART, RLENGTH); exit}' 2>/dev/null || \
+    awk 'match($0, /[0-9]+%/) {print substr($0, RSTART, RLENGTH); exit}' 2>/dev/null || true
+}
+
+# Bounded, read-only cache preview allowlist (never deletes, moves, or writes).
+# Format: "<category_id>|<relative_path>|<note>"
+CLEANUP_ALLOWLIST="user_caches|Library/Caches|general_caches
+user_logs|Library/Logs|diagnostic_logs
+xcode_derived_data|Library/Developer/Xcode/DerivedData|optional_dev_cache
+xcode_archives|Library/Developer/Xcode/Archives|review_only_archives
+homebrew_cache|Library/Caches/Homebrew|subset_of_user_caches
+pip_cache|Library/Caches/pip|subset_of_user_caches
+npm_cache|.npm/_cacache|optional_dev_cache"
+
+CLEANUP_MAX_ENTRIES=50000
+
+kib_to_mib() {
+  local k="${1:-}"
+  if [[ "$k" =~ ^[0-9]+$ ]]; then
+    /usr/bin/awk -v v="$k" 'BEGIN { printf "%.1f", v / 1024.0 }' 2>/dev/null || \
+      awk -v v="$k" 'BEGIN { printf "%.1f", v / 1024.0 }' 2>/dev/null || printf '%s' 'unavailable'
+  else
+    printf '%s' 'unavailable'
+  fi
+}
+
+check_safe_category_path() {
+  # Verifies base_home and every component of rel_path without following symlinks.
+  # Prints status: ok | missing | skipped_symlink | skipped_not_dir
+  local base_home="$1" rel_path="$2" cur part old_ifs
+  if [ -z "$base_home" ] || [ -L "$base_home" ] || [ ! -d "$base_home" ]; then
+    printf '%s' 'skipped_symlink'
+    return 0
+  fi
+  cur="$base_home"
+  old_ifs="$IFS"
+  IFS='/'
+  for part in $rel_path; do
+    IFS="$old_ifs"
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      printf '%s' 'skipped_symlink'
+      return 0
+    fi
+    if [ ! -e "$cur" ]; then
+      printf '%s' 'missing'
+      return 0
+    fi
+    if [ ! -d "$cur" ]; then
+      printf '%s' 'skipped_not_dir'
+      return 0
+    fi
+    IFS='/'
   done
-  if command -v networkQuality >/dev/null 2>&1; then
-    printf '\n%s\n' 'Apple networkQuality (may take a minute):'
-    networkQuality -s || printf '%s\n' 'networkQuality did not complete.'
+  IFS="$old_ifs"
+  printf '%s' 'ok'
+}
+
+measure_dir_kib_bounded() {
+  # Uses native du -P -x -s -k (no symlink follow, no volume crossing).
+  # Note: check-then-du is not race-proof (TOCTOU), and the entry cap does not
+  # bound wall-clock duration on slow filesystems.
+  # Emits "<status> <kib_or_unavailable>".
+  local target="$1" entry_count find_rc du_out du_rc kib find_incomplete=0
+  if [ -x /usr/bin/find ]; then
+    entry_count="$(/usr/bin/find -P "$target" -xdev -print 2>/dev/null | /usr/bin/head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | /usr/bin/wc -l 2>/dev/null | /usr/bin/tr -d ' ' 2>/dev/null; exit "${PIPESTATUS[0]:-0}")"
+    find_rc=$?
   else
-    printf '%s\n' 'networkQuality unavailable.'
+    entry_count="$(find -P "$target" -xdev -print 2>/dev/null | head -n $((CLEANUP_MAX_ENTRIES + 1)) 2>/dev/null | wc -l 2>/dev/null | tr -d ' ' 2>/dev/null; exit "${PIPESTATUS[0]:-0}")"
+    find_rc=$?
   fi
+  # SIGPIPE (141) is expected when head closes the pipe at CLEANUP_MAX_ENTRIES + 1.
+  if [ "$find_rc" -ne 0 ] && [ "$find_rc" -ne 141 ]; then
+    find_incomplete=1
+  fi
+  if [[ "$entry_count" =~ ^[0-9]+$ ]] && [ "$entry_count" -gt "$CLEANUP_MAX_ENTRIES" ]; then
+    printf '%s' 'skipped_bound_exceeded unavailable'
+    return 0
+  fi
+  du_rc=0
+  if [ -x /usr/bin/du ]; then
+    du_out="$(run_cmd /usr/bin/du -P -x -s -k "$target" 2>/dev/null)" || du_rc=$?
+  else
+    du_out="$(run_cmd du -P -x -s -k "$target" 2>/dev/null)" || du_rc=$?
+  fi
+  kib="$(printf '%s\n' "$du_out" | /usr/bin/awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' 2>/dev/null || \
+         printf '%s\n' "$du_out" | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' 2>/dev/null || true)"
+  kib="$(sanitize_uint "$kib")"
+  if [ "$du_rc" -ne 0 ] || [ "$find_incomplete" -eq 1 ]; then
+    printf 'partial %s' "$kib"
+  elif [ "$kib" = "unavailable" ]; then
+    printf '%s' 'unavailable unavailable'
+  else
+    printf 'ok %s' "$kib"
+  fi
+}
+
+run_cleanup_preview() {
+  local share="$1"
+  local base_home="${2:-${HOME:-}}"
+  local line cat_id rel_path note path_status measured status kib mib
+
+  if [ "$share" -eq 0 ]; then
+    section 'Cleanup candidate preview (READ-ONLY — never deletes)'
+    printf '%s\n' 'Observed disk usage only — not guaranteed reclaimable bytes. APFS clones, shared blocks, and hard links affect actual savings.'
+    printf '%s\n' 'Review manually; no deletion commands are executed or emitted. Categories marked subset_of_user_caches overlap user_caches.'
+  else
+    emit_kv 'cleanup_preview_mode' 'read_only_observed_usage'
+    emit_kv 'cleanup_preview_caveat' 'not_guaranteed_reclaimable_review_manually'
+  fi
+
+  if [ -z "$base_home" ] || [ -L "$base_home" ] || [ ! -d "$base_home" ]; then
+    if [ "$share" -eq 1 ]; then
+      emit_kv 'cleanup_preview_status' 'home_unavailable_or_symlink'
+    else
+      printf '%s\n' 'Cleanup preview skipped: home directory unavailable or symlinked.'
+    fi
+    return 0
+  fi
+
+  while IFS='|' read -r cat_id rel_path note; do
+    [ -z "$cat_id" ] && continue
+    path_status="$(check_safe_category_path "$base_home" "$rel_path")"
+    if [ "$path_status" = "ok" ]; then
+      measured="$(measure_dir_kib_bounded "$base_home/$rel_path")"
+      status="${measured%% *}"
+      kib="${measured##* }"
+    else
+      status="$path_status"
+      kib="unavailable"
+    fi
+    mib="$(kib_to_mib "$kib")"
+    if [ "$share" -eq 1 ]; then
+      emit_kv "cleanup_${cat_id}_status" "$status"
+      emit_kv "cleanup_${cat_id}_kib" "$kib"
+      emit_kv "cleanup_${cat_id}_note" "$note"
+    else
+      printf '%-20s status=%-22s observed_kib=%-12s observed_mib=%-10s (%s)\n' "$cat_id" "$status" "$kib" "$mib" "$note"
+    fi
+  done <<EOF
+$CLEANUP_ALLOWLIST
+EOF
+}
+
+collect_report() {
+  local share="$1"
+  local network="$2"
+  local ai_readiness="${3:-0}"
+  local cleanup_preview="${4:-0}"
+  local network_quality="${5:-0}"
+  local os_ver arch mem_bytes mem_gib volume df_raw storage_pair total_kib avail_kib total_gib avail_gib
+  local pressure_raw pressure_level swap_raw swap_pair swap_total_mib swap_used_mib
+  local batt_raw batt_pct batt_state_pair batt_source batt_charging ioreg_raw batt_fields
+  local batt_installed batt_cycles batt_design batt_max batt_condition
+
+  os_ver="$(sanitize_version "$(run_cmd /usr/bin/sw_vers -productVersion 2>/dev/null | /usr/bin/head -n 1 2>/dev/null || true)")"
+  arch="$(sanitize_arch "$(run_cmd /usr/bin/uname -m 2>/dev/null | /usr/bin/head -n 1 2>/dev/null || true)")"
+  mem_bytes="$(sanitize_uint "$(run_cmd /usr/sbin/sysctl -n hw.memsize 2>/dev/null | /usr/bin/head -n 1 2>/dev/null || true)")"
+  mem_gib="$(bytes_to_gib "$mem_bytes")"
+
+  volume=/
+  [ ! -d /System/Volumes/Data ] || volume=/System/Volumes/Data
+  df_raw="$(run_cmd /bin/df -k "$volume" 2>/dev/null || true)"
+  storage_pair="$(printf '%s\n' "$df_raw" | parse_storage_df_k)"
+  total_kib="unavailable"
+  avail_kib="unavailable"
+  if [ -n "$storage_pair" ]; then
+    total_kib="$(sanitize_uint "${storage_pair%% *}")"
+    avail_kib="$(sanitize_uint "${storage_pair##* }")"
+  fi
+  total_gib="$(kib_to_gib "$total_kib")"
+  avail_gib="$(kib_to_gib "$avail_kib")"
+
+  pressure_raw="$(run_cmd /usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null | /usr/bin/head -n 1 2>/dev/null || true)"
+  pressure_level="$(parse_memory_pressure_level "$pressure_raw")"
+
+  swap_raw="$(run_cmd /usr/sbin/sysctl -n vm.swapusage 2>/dev/null | /usr/bin/head -n 1 2>/dev/null || true)"
+  swap_pair="$(printf '%s\n' "$swap_raw" | parse_swapusage)"
+  swap_total_mib="unavailable"
+  swap_used_mib="unavailable"
+  if [ -n "$swap_pair" ]; then
+    swap_total_mib="$(sanitize_num "${swap_pair%% *}")"
+    swap_used_mib="$(sanitize_num "${swap_pair##* }")"
+  fi
+
+  batt_raw="$(run_cmd /usr/bin/pmset -g batt 2>/dev/null || true)"
+  batt_pct="$(sanitize_pct "$(printf '%s\n' "$batt_raw" | parse_battery_pct)")"
+  batt_state_pair="$(parse_battery_state "$batt_raw")"
+  batt_source="${batt_state_pair%% *}"
+  batt_charging="${batt_state_pair##* }"
+
+  ioreg_raw="$(run_cmd /usr/sbin/ioreg -r -c AppleSmartBattery -l 2>/dev/null || true)"
+  batt_fields="$(printf '%s\n' "$ioreg_raw" | parse_ioreg_battery_fields)"
+  batt_installed="unknown"
+  batt_cycles="unavailable"
+  batt_design="unavailable"
+  batt_max="unavailable"
+  if [ -n "$batt_fields" ]; then
+    read -r batt_installed batt_cycles batt_design batt_max <<EOF
+$batt_fields
+EOF
+    batt_cycles="$(sanitize_uint "$batt_cycles")"
+    batt_design="$(sanitize_uint "$batt_design")"
+    batt_max="$(sanitize_uint "$batt_max")"
+  fi
+  batt_ratio_pct="unavailable"
+  if [ "$batt_installed" = "no" ]; then
+    batt_condition="not_present"
+    batt_cycles="unavailable"
+  else
+    local batt_est
+    batt_est="$(estimate_battery_capacity_ratio "$batt_design" "$batt_max")"
+    batt_ratio_pct="${batt_est%% *}"
+    batt_condition="${batt_est##* }"
+  fi
+
+  if [ "$share" -eq 1 ]; then
+    emit_kv 'schema_version' "$SCHEMA_VERSION"
+    emit_kv 'tool' "$TOOL_NAME"
+    emit_kv 'mode' 'share'
+    emit_kv 'os_version' "$os_ver"
+    emit_kv 'architecture' "$arch"
+    emit_kv 'physical_memory_bytes' "$mem_bytes"
+    emit_kv 'physical_memory_gib' "$mem_gib"
+    emit_kv 'memory_pressure_level' "$pressure_level"
+    emit_kv 'swap_total_mib' "$swap_total_mib"
+    emit_kv 'swap_used_mib' "$swap_used_mib"
+    emit_kv 'storage_total_kib' "$total_kib"
+    emit_kv 'storage_available_kib' "$avail_kib"
+    emit_kv 'storage_total_gib' "$total_gib"
+    emit_kv 'storage_available_gib' "$avail_gib"
+    emit_kv 'battery_present' "$batt_installed"
+    emit_kv 'battery_charge' "$batt_pct"
+    emit_kv 'battery_power_source' "$batt_source"
+    emit_kv 'battery_charging_state' "$batt_charging"
+    emit_kv 'battery_cycle_count' "$batt_cycles"
+    emit_kv 'battery_capacity_ratio_pct' "$batt_ratio_pct"
+    emit_kv 'battery_capacity_estimate' "$batt_condition"
+  else
+    section 'System'
+    printf 'macOS: %s\n' "$os_ver"
+    printf 'Architecture: %s\n' "$arch"
+    printf 'Physical memory: %s GiB (%s bytes)\n' "$mem_gib" "$mem_bytes"
+
+    section 'Storage'
+    if [ "$total_kib" != "unavailable" ] && [ "$avail_kib" != "unavailable" ]; then
+      printf 'Total: %s GiB (%s KiB)\n' "$total_gib" "$total_kib"
+      printf 'Available: %s GiB (%s KiB)\n' "$avail_gib" "$avail_kib"
+      printf '%s\n' 'Note: APFS volumes share container capacity; available space reflects current snapshot.'
+    else
+      printf '%s\n' 'Storage usage unavailable.'
+    fi
+    if [ -n "$df_raw" ]; then
+      printf '%s\n' "$df_raw" | /usr/bin/head -n 2 2>/dev/null || printf '%s\n' "$df_raw" | head -n 2
+    fi
+
+    section 'Memory counters'
+    printf 'Memory pressure level: %s (distinct from bare free RAM)\n' "$pressure_level"
+    printf 'Swap used / total (MiB): %s / %s\n' "$swap_used_mib" "$swap_total_mib"
+    run_cmd /usr/bin/vm_stat 2>/dev/null | /usr/bin/head -n 14 2>/dev/null || printf '%s\n' 'Memory counters unavailable.'
+
+    section 'Battery'
+    if [ "$batt_installed" = "no" ] || { [ "$batt_pct" = "unavailable" ] && [ "$batt_cycles" = "unavailable" ]; }; then
+      printf '%s\n' 'Battery unavailable (e.g. desktop Mac or restricted environment).'
+    else
+      printf 'Charge: %s (note: charge level is not battery health)\n' "$batt_pct"
+      printf 'Power source: %s | State: %s\n' "$batt_source" "$batt_charging"
+      printf 'Cycle count: %s | Capacity ratio estimate: %s%% (%s; not Apple service diagnosis)\n' "$batt_cycles" "$batt_ratio_pct" "$batt_condition"
+    fi
+  fi
+
+  if [ "$ai_readiness" -eq 1 ]; then
+    local tier
+    tier="$(ai_readiness_tier "$mem_bytes")"
+    if [ "$share" -eq 1 ]; then
+      emit_kv 'ai_readiness_tier' "$tier"
+      emit_kv 'ai_readiness_note' 'conservative_estimate_depends_on_quantization_context_and_os_overhead'
+    else
+      section 'Local AI readiness (conservative estimate)'
+      printf 'Architecture: %s | Physical RAM: %s GiB | Available storage: %s GiB\n' "$arch" "$mem_gib" "$avail_gib"
+      case "$tier" in
+        constrained_8gb_small_quantized_1b_4b)
+          printf '%s\n' 'Guidance: ~8 GB or less — prefer small quantized models (~1B-4B) with modest context; avoid large parallel workloads.'
+          ;;
+        moderate_16gb_quantized_7b_8b)
+          printf '%s\n' 'Guidance: ~16 GB — quantized ~7B-8B models are typically practical with modest context.'
+          ;;
+        comfortable_24_32gb_quantized_14b)
+          printf '%s\n' 'Guidance: ~24-32 GB — quantized ~14B models are typically practical depending on context size.'
+          ;;
+        headroom_36gb_plus_larger_quantized)
+          printf '%s\n' 'Guidance: ~36 GB+ — larger quantized models may fit depending on context and macOS overhead.'
+          ;;
+        *)
+          printf '%s\n' 'Guidance: unavailable (physical memory could not be determined).'
+          ;;
+      esac
+      printf '%s\n' 'Caveat: Estimate only — not a guaranteed fit. Actual headroom depends on quantization, context length, macOS overhead, and APFS shared storage.'
+    fi
+  fi
+
+  if [ "$cleanup_preview" -eq 1 ]; then
+    run_cleanup_preview "$share"
+  fi
+
+  if [ "$network" -eq 1 ]; then
+    run_network_section "$share" "$network_quality"
+  fi
+
+  if [ "$share" -eq 1 ]; then
+    emit_kv 'report_status' 'complete'
+    emit_kv 'redaction_note' 'allowlisted_fields_only_no_guarantee_for_appended_text'
+  else
+    printf '\n%s\n' 'Report complete. Review output before sharing.'
+  fi
+}
+
+parse_ping_summary() {
+  # Parses macOS BSD ping output on stdin.
+  # Emits: "<sent> <received> <loss_pct> <rtt_min> <rtt_avg> <rtt_max>"
+  # Missing values are emitted as 'unavailable' (never '0').
+  /usr/bin/awk '
+    /packets transmitted/ {
+      if (match($0, /[0-9]+ packets transmitted/)) {
+        s = substr($0, RSTART, RLENGTH); sub(/ packets transmitted/, "", s); sent = s;
+      }
+      if (match($0, /[0-9]+ (packets )?received/)) {
+        r = substr($0, RSTART, RLENGTH); sub(/ (packets )?received/, "", r); recv = r;
+      }
+      if (match($0, /[0-9]+(\.[0-9]+)?% packet loss/)) {
+        l = substr($0, RSTART, RLENGTH); sub(/% packet loss/, "", l); loss = l;
+      }
+    }
+    /round-trip min\/avg\/max/ {
+      sub(/.*= /, "", $0);
+      sub(/ ms.*/, "", $0);
+      n = split($0, parts, "/");
+      if (n >= 3 && parts[1] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[2] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[3] ~ /^[0-9]+(\.[0-9]+)?$/) {
+        rmin = parts[1]; ravg = parts[2]; rmax = parts[3];
+      }
+    }
+    END {
+      if (sent == "") sent = "unavailable";
+      if (recv == "") recv = "unavailable";
+      if (loss == "") loss = "unavailable";
+      if (rmin == "") rmin = "unavailable";
+      if (ravg == "") ravg = "unavailable";
+      if (rmax == "") rmax = "unavailable";
+      print sent, recv, loss, rmin, ravg, rmax;
+    }
+  ' 2>/dev/null || \
+  awk '
+    /packets transmitted/ {
+      if (match($0, /[0-9]+ packets transmitted/)) {
+        s = substr($0, RSTART, RLENGTH); sub(/ packets transmitted/, "", s); sent = s;
+      }
+      if (match($0, /[0-9]+ (packets )?received/)) {
+        r = substr($0, RSTART, RLENGTH); sub(/ (packets )?received/, "", r); recv = r;
+      }
+      if (match($0, /[0-9]+(\.[0-9]+)?% packet loss/)) {
+        l = substr($0, RSTART, RLENGTH); sub(/% packet loss/, "", l); loss = l;
+      }
+    }
+    /round-trip min\/avg\/max/ {
+      sub(/.*= /, "", $0);
+      sub(/ ms.*/, "", $0);
+      n = split($0, parts, "/");
+      if (n >= 3 && parts[1] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[2] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[3] ~ /^[0-9]+(\.[0-9]+)?$/) {
+        rmin = parts[1]; ravg = parts[2]; rmax = parts[3];
+      }
+    }
+    END {
+      if (sent == "") sent = "unavailable";
+      if (recv == "") recv = "unavailable";
+      if (loss == "") loss = "unavailable";
+      if (rmin == "") rmin = "unavailable";
+      if (ravg == "") ravg = "unavailable";
+      if (rmax == "") rmax = "unavailable";
+      print sent, recv, loss, rmin, ravg, rmax;
+    }
+  ' 2>/dev/null || true
+}
+
+classify_ping_status() {
+  local rc="$1" sent="$2" recv="$3" loss="$4"
+  if [ "$rc" -eq 142 ] || [ "$rc" -eq 124 ]; then
+    printf '%s' 'timeout'
+    return 0
+  fi
+  if [ "$sent" = "unavailable" ] || [ "$recv" = "unavailable" ]; then
+    printf '%s' 'unavailable'
+    return 0
+  fi
+  if [ "$recv" -eq 0 ] 2>/dev/null; then
+    printf '%s' 'no_reply'
+    return 0
+  fi
+  if [ "$loss" = "0" ] || [ "$loss" = "0.0" ]; then
+    printf '%s' 'ok'
+    return 0
+  fi
+  printf '%s' 'partial_loss'
+}
+
+probe_ping_target() {
+  # Emits "<status> <sent> <received> <loss_pct> <rtt_min> <rtt_avg> <rtt_max>"
+  local target="$1" raw rc summary sent recv loss rmin ravg rmax status
+  rc=0
+  raw="$(run_net_cmd /sbin/ping -n -c 4 -W 1000 -t 8 "$target" 2>/dev/null)" || rc=$?
+  summary="$(printf '%s\n' "$raw" | parse_ping_summary)"
+  sent="unavailable"; recv="unavailable"; loss="unavailable"
+  rmin="unavailable"; ravg="unavailable"; rmax="unavailable"
+  if [ -n "$summary" ]; then
+    read -r sent recv loss rmin ravg rmax <<EOF
+$summary
+EOF
+    sent="$(sanitize_uint "$sent")"
+    recv="$(sanitize_uint "$recv")"
+    loss="$(sanitize_num "$loss")"
+    rmin="$(sanitize_num "$rmin")"
+    ravg="$(sanitize_num "$ravg")"
+    rmax="$(sanitize_num "$rmax")"
+  fi
+  status="$(classify_ping_status "$rc" "$sent" "$recv" "$loss")"
+  printf '%s %s %s %s %s %s %s' "$status" "$sent" "$recv" "$loss" "$rmin" "$ravg" "$rmax"
+}
+
+emit_ping_result() {
+  local share="$1" key="$2" title="$3" result="$4"
+  local status sent recv loss rmin ravg rmax
+  read -r status sent recv loss rmin ravg rmax <<EOF
+$result
+EOF
+  if [ "$share" -eq 1 ]; then
+    emit_kv "net_${key}_status" "$status"
+    emit_kv "net_${key}_sent" "$sent"
+    emit_kv "net_${key}_received" "$recv"
+    emit_kv "net_${key}_loss_pct" "$loss"
+    emit_kv "net_${key}_rtt_min_ms" "$rmin"
+    emit_kv "net_${key}_rtt_avg_ms" "$ravg"
+    emit_kv "net_${key}_rtt_max_ms" "$rmax"
+  else
+    printf '  %-18s status=%-18s sent=%s recv=%s loss_pct=%s rtt_ms(min/avg/max)=%s/%s/%s\n' \
+      "$title" "$status" "$sent" "$recv" "$loss" "$rmin" "$ravg" "$rmax"
+  fi
+}
+
+_restore_network_traps() {
+  local prev_int="$1" prev_term="$2"
+  if [ -n "$prev_int" ]; then
+    eval "$prev_int"
+  else
+    trap - INT
+  fi
+  if [ -n "$prev_term" ]; then
+    eval "$prev_term"
+  else
+    trap - TERM
+  fi
+}
+
+run_network_section() {
+  local share="$1"
+  local run_nq="${2:-0}"
+  local gw_raw gateway gw_res ext_a_res ext_b_res gw_status ext_a_status ext_b_status interp nq_status
+  local prev_int_trap prev_term_trap
+
+  prev_int_trap="$(trap -p INT)"
+  prev_term_trap="$(trap -p TERM)"
+  trap '_restore_network_traps "$prev_int_trap" "$prev_term_trap"; printf "\nNetwork diagnostics interrupted.\n" >&2; return 130' INT TERM
+
+  gw_raw="$(run_net_cmd /sbin/route -n get -inet default 2>/dev/null || true)"
+  gateway="$(printf '%s\n' "$gw_raw" | /usr/bin/awk '/gateway:/ {print $2; exit}' 2>/dev/null || \
+             printf '%s\n' "$gw_raw" | awk '/gateway:/ {print $2; exit}' 2>/dev/null || true)"
+
+  if [ "$share" -eq 1 ]; then
+    emit_kv 'network_mode' 'opt_in_bounded_icmp'
+  else
+    section 'Network diagnostics (opt-in)'
+    printf '%s\n' 'Probes send up to 4 ICMP packets per destination (-n, no DNS, max 8s timeout each). ICMP may be blocked or rate-limited.'
+  fi
+
+  if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    gw_res="$(probe_ping_target "$gateway")"
+  else
+    gw_res="skipped_no_gateway unavailable unavailable unavailable unavailable unavailable unavailable"
+  fi
+  emit_ping_result "$share" 'gateway' 'IPv4 gateway' "$gw_res"
+
+  ext_a_res="$(probe_ping_target '1.1.1.1')"
+  emit_ping_result "$share" 'external_probe_a' '1.1.1.1' "$ext_a_res"
+
+  ext_b_res="$(probe_ping_target '8.8.8.8')"
+  emit_ping_result "$share" 'external_probe_b' '8.8.8.8' "$ext_b_res"
+
+  gw_status="${gw_res%% *}"
+  ext_a_status="${ext_a_res%% *}"
+  ext_b_status="${ext_b_res%% *}"
+
+  if [ "$gw_status" = "skipped_no_gateway" ]; then
+    interp="no_ipv4_default_route_observed"
+  elif [ "$gw_status" = "no_reply" ] && [ "$ext_a_status" = "ok" ]; then
+    interp="gateway_icmp_may_be_filtered_external_reachable"
+  elif [ "$gw_status" = "ok" ] && [ "$ext_a_status" != "ok" ] && [ "$ext_b_status" != "ok" ]; then
+    interp="gateway_reachable_external_icmp_incomplete_not_proof_of_isp_failure"
+  elif [ "$gw_status" = "ok" ] && [ "$ext_a_status" = "ok" ] && [ "$ext_b_status" = "ok" ]; then
+    interp="gateway_and_external_icmp_responsive"
+  else
+    interp="mixed_or_incomplete_icmp_results_not_proof_of_isp_failure"
+  fi
+
+  if [ "$share" -eq 1 ]; then
+    emit_kv 'net_interpretation' "$interp"
+  else
+    printf 'Interpretation: %s\n' "$interp"
+    printf '%s\n' 'Caveat: Packet loss or missing ICMP replies alone does not prove an ISP outage; VPNs, routers, or firewalls may filter ICMP.'
+  fi
+
+  if [ "$run_nq" -eq 1 ]; then
+    if [ -x /usr/bin/networkQuality ]; then
+      if [ "$share" -eq 1 ]; then
+        if run_net_cmd /usr/bin/networkQuality -s >/dev/null 2>&1; then
+          nq_status="completed"
+        else
+          nq_status="incomplete"
+        fi
+        emit_kv 'net_network_quality_status' "$nq_status"
+      else
+        printf '\n%s\n' 'Apple networkQuality (opt-in sub-option; may take 30-60s and consume significant data):'
+        if run_net_cmd /usr/bin/networkQuality -s; then
+          nq_status="completed"
+        else
+          printf '%s\n' 'networkQuality did not complete.'
+          nq_status="incomplete"
+        fi
+      fi
+    else
+      nq_status="unavailable"
+      if [ "$share" -eq 1 ]; then
+        emit_kv 'net_network_quality_status' "$nq_status"
+      else
+        printf '%s\n' 'networkQuality unavailable.'
+      fi
+    fi
+  else
+    if [ "$share" -eq 1 ]; then
+      emit_kv 'net_network_quality_status' 'not_requested'
+    else
+      printf '%s\n' 'networkQuality skipped (pass --network-quality with --network to opt in; no portable timeout flag).'
+    fi
+  fi
+
+  _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+}
+
+main() {
+  local share=0
+  local network=0
+  local network_quality=0
+  local ai_readiness=0
+  local cleanup_preview=0
+  local seen_help=0
+  local arg
+
+  for arg in "$@"; do
+    case "$arg" in
+      --help|-h) seen_help=1 ;;
+      --share) share=1 ;;
+      --network) network=1 ;;
+      --network-quality) network_quality=1 ;;
+      --ai-readiness) ai_readiness=1 ;;
+      --cleanup-preview) cleanup_preview=1 ;;
+      *) usage >&2; return 2 ;;
+    esac
+  done
+
+  if [ "$seen_help" -eq 1 ]; then
+    if [ "$#" -gt 1 ]; then
+      usage >&2
+      return 2
+    fi
+    usage
+    return 0
+  fi
+
+  if [ "$network_quality" -eq 1 ] && [ "$network" -ne 1 ]; then
+    printf '%s\n' 'Error: --network-quality requires --network.' >&2
+    usage >&2
+    return 2
+  fi
+
+  if [ "$(run_cmd /usr/bin/uname -s 2>/dev/null || uname -s)" != "Darwin" ]; then
+    printf '%s\n' 'This diagnostic tool requires macOS.' >&2
+    return 1
+  fi
+
+  collect_report "$share" "$network" "$ai_readiness" "$cleanup_preview" "$network_quality"
+  return 0
+}
+
+# Only execute main when run directly; sourcing loads pure functions for fixture tests.
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  main "$@"
+  exit $?
 fi
-printf '\n%s\n' 'Report complete. Review output before sharing.'
