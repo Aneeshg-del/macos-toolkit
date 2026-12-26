@@ -694,6 +694,10 @@ EOF
   fi
 }
 
+has_network_quality() {
+  [ -x /usr/bin/networkQuality ]
+}
+
 _restore_network_traps() {
   local prev_int="$1" prev_term="$2"
   if [ -n "$prev_int" ]; then
@@ -784,9 +788,15 @@ run_network_section() {
   fi
 
   if [ "$run_nq" -eq 1 ]; then
-    if [ -x /usr/bin/networkQuality ]; then
+    if has_network_quality; then
+      local nq_rc=0
       if [ "$share" -eq 1 ]; then
-        if run_net_cmd /usr/bin/networkQuality -s >/dev/null 2>&1; then
+        run_net_cmd /usr/bin/networkQuality -s >/dev/null 2>&1 || nq_rc=$?
+        if [ "$net_interrupted_rc" -ne 0 ]; then
+          _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+          return "$net_interrupted_rc"
+        fi
+        if [ "$nq_rc" -eq 0 ]; then
           nq_status="completed"
         else
           nq_status="incomplete"
@@ -794,7 +804,12 @@ run_network_section() {
         emit_kv 'net_network_quality_status' "$nq_status"
       else
         printf '\n%s\n' 'Apple networkQuality (opt-in sub-option; may take 30-60s and consume significant data):'
-        if run_net_cmd /usr/bin/networkQuality -s; then
+        run_net_cmd /usr/bin/networkQuality -s || nq_rc=$?
+        if [ "$net_interrupted_rc" -ne 0 ]; then
+          _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+          return "$net_interrupted_rc"
+        fi
+        if [ "$nq_rc" -eq 0 ]; then
           nq_status="completed"
         else
           printf '%s\n' 'networkQuality did not complete.'

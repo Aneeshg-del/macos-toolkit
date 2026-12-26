@@ -491,5 +491,74 @@ assert_eq "main --network TERM exits 143" "143" "$e2e_term_rc"
 assert_contains "terminated default reports interrupted" "Report interrupted; output may be incomplete." "$e2e_term_out"
 assert_not_contains "terminated default never claims complete" "Report complete." "$e2e_term_out"
 
+# 15. INT/TERM during optional networkQuality propagates exit code, restores traps, no false completion
+nq_int_rc=0
+nq_int_out="$(bash -c '
+  . "$1"
+  has_network_quality() { return 0; }
+  trap "printf \"CALLER_INT\\n\"" INT
+  trap "printf \"CALLER_TERM\\n\"" TERM
+  run_cmd() {
+    case "$1" in
+      /usr/bin/uname) if [ "${2:-}" = "-s" ]; then printf "Darwin\n"; else printf "arm64\n"; fi ;;
+      /usr/bin/sw_vers) printf "15.2.1\n" ;;
+      /usr/sbin/sysctl) printf "8589934592\n" ;;
+      *) return 1 ;;
+    esac
+  }
+  run_net_cmd() {
+    case "$1" in
+      /sbin/route) printf "no default route\n"; return 1 ;;
+      /sbin/ping) printf "4 packets transmitted, 4 packets received, 0.0%% packet loss\nround-trip min/avg/max/stddev = 10.0/12.0/14.0/1.0 ms\n"; return 0 ;;
+      /usr/bin/networkQuality) kill -INT "$$"; sleep 0.05; return 130 ;;
+      *) return 1 ;;
+    esac
+  }
+  main --share --network --network-quality 2>/dev/null
+  rc=$?
+  printf "TRAP_INT=%s TRAP_TERM=%s\n" "$(trap -p INT)" "$(trap -p TERM)"
+  exit "$rc"
+' _ "$script")" || nq_int_rc=$?
+assert_eq "networkQuality INT exits 130" "130" "$nq_int_rc"
+assert_contains "networkQuality INT reports interrupted" "report_status: interrupted" "$nq_int_out"
+assert_not_contains "networkQuality INT omits nq status" "net_network_quality_status:" "$nq_int_out"
+assert_not_contains "networkQuality INT never claims complete" "report_status: complete" "$nq_int_out"
+assert_contains "networkQuality INT restores INT trap" "CALLER_INT" "$nq_int_out"
+assert_contains "networkQuality INT restores TERM trap" "CALLER_TERM" "$nq_int_out"
+
+nq_term_rc=0
+nq_term_out="$(bash -c '
+  . "$1"
+  has_network_quality() { return 0; }
+  trap "printf \"CALLER_INT\\n\"" INT
+  trap "printf \"CALLER_TERM\\n\"" TERM
+  run_cmd() {
+    case "$1" in
+      /usr/bin/uname) if [ "${2:-}" = "-s" ]; then printf "Darwin\n"; else printf "arm64\n"; fi ;;
+      /usr/bin/sw_vers) printf "15.2.1\n" ;;
+      /usr/sbin/sysctl) printf "8589934592\n" ;;
+      *) return 1 ;;
+    esac
+  }
+  run_net_cmd() {
+    case "$1" in
+      /sbin/route) printf "no default route\n"; return 1 ;;
+      /sbin/ping) printf "4 packets transmitted, 4 packets received, 0.0%% packet loss\nround-trip min/avg/max/stddev = 10.0/12.0/14.0/1.0 ms\n"; return 0 ;;
+      /usr/bin/networkQuality) kill -TERM "$$"; sleep 0.05; return 143 ;;
+      *) return 1 ;;
+    esac
+  }
+  main --network --network-quality 2>/dev/null
+  rc=$?
+  printf "TRAP_INT=%s TRAP_TERM=%s\n" "$(trap -p INT)" "$(trap -p TERM)"
+  exit "$rc"
+' _ "$script")" || nq_term_rc=$?
+assert_eq "networkQuality TERM exits 143" "143" "$nq_term_rc"
+assert_contains "networkQuality TERM reports interrupted" "Report interrupted; output may be incomplete." "$nq_term_out"
+assert_not_contains "networkQuality TERM omits incomplete message" "networkQuality did not complete." "$nq_term_out"
+assert_not_contains "networkQuality TERM never claims complete" "Report complete." "$nq_term_out"
+assert_contains "networkQuality TERM restores INT trap" "CALLER_INT" "$nq_term_out"
+assert_contains "networkQuality TERM restores TERM trap" "CALLER_TERM" "$nq_term_out"
+
 printf '\nFixture summary: %d passed, %d failed\n' "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]
