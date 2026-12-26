@@ -21,6 +21,8 @@ Shared instructions for coding and review agents collaborating on `macos-toolkit
 | Smoke test | `tests/smoke.sh` |
 | Synthetic fixture & privacy tests | `tests/fixtures.sh` |
 | Report schema docs | `docs/report-format.md` |
+| Cleanup preview docs | `docs/cleanup-preview.md` |
+| Network diagnostics docs | `docs/network-diagnostics.md` |
 | CI workflow | `.github/workflows/ci.yml` |
 | Handoff log | `docs/HANDOFF.md` |
 
