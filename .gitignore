@@ -1,0 +1,6 @@
+# Local logs and machine-specific artifacts
+.DS_Store
+*.log
+.env
+.env.*
+*.local

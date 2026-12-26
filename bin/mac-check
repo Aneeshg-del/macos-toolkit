@@ -1,0 +1,61 @@
+#!/bin/bash
+# Read-only diagnostics; no personal documents, cleanup, or configuration writes.
+set -u
+
+usage() {
+  printf '%s\n' 'Usage: mac-check [--network | --help]' \
+    'Default: local macOS health report (no network requests).' \
+    '--network: also ping the gateway, 1.1.1.1 and 8.8.8.8 and run networkQuality.'
+}
+
+if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
+network=0
+case "${1:-}" in
+  "") ;;
+  --help|-h) usage; exit 0 ;;
+  --network) network=1 ;;
+  *) usage >&2; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then
+  printf '%s\n' 'This diagnostic tool requires macOS.' >&2
+  exit 1
+fi
+
+section() { printf '\n=== %s ===\n' "$1"; }
+section 'System'
+printf 'macOS: '; /usr/bin/sw_vers -productVersion
+printf 'Architecture: '; /usr/bin/uname -m
+printf 'Physical memory (bytes): '; /usr/sbin/sysctl -n hw.memsize 2>/dev/null || printf '%s\n' 'Unavailable in this environment.'
+section 'Storage'
+# The Data volume is normally where user files and apps consume disk space.
+volume=/
+[ ! -d /System/Volumes/Data ] || volume=/System/Volumes/Data
+/bin/df -h "$volume"
+section 'Memory counters'
+/usr/bin/vm_stat | /usr/bin/head -n 14
+section 'Battery'
+battery=$(/usr/bin/pmset -g batt 2>/dev/null | /usr/bin/awk 'match($0, /[0-9]+%/) {print substr($0, RSTART, RLENGTH); exit}')
+if [ -n "$battery" ]; then printf 'Charge: %s\n' "$battery"; else printf '%s\n' 'Battery unavailable (e.g. desktop Mac).'; fi
+
+if [ "$network" -eq 1 ]; then
+  section 'Network diagnostics (opt-in)'
+  printf '%s\n' 'These probes send network traffic. ICMP may be blocked.'
+  gateway=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/gateway:/ {print $2; exit}')
+  if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '\n%s\n' 'Default IPv4 gateway:'
+    /sbin/ping -c 5 -W 1000 "$gateway" || printf '%s\n' 'Gateway probe incomplete.'
+  else
+    printf '%s\n' 'No IPv4 gateway found; skipping gateway ping.'
+  fi
+  for target in 1.1.1.1 8.8.8.8; do
+    printf '\nTarget: %s\n' "$target"
+    /sbin/ping -c 5 -W 1000 "$target" || printf '%s\n' 'Probe incomplete.'
+  done
+  if command -v networkQuality >/dev/null 2>&1; then
+    printf '\n%s\n' 'Apple networkQuality (may take a minute):'
+    networkQuality -s || printf '%s\n' 'networkQuality did not complete.'
+  else
+    printf '%s\n' 'networkQuality unavailable.'
+  fi
+fi
+printf '\n%s\n' 'Report complete. Review output before sharing.'
