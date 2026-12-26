@@ -43,7 +43,19 @@ Excluded by design:
 | `report_status` | `complete` | — |
 | `redaction_note` | Explicit caveat on externally appended text | — |
 
-Optional sections (`--cleanup-preview`, `--network`, etc.) add allowlisted keys documented alongside their respective flags. See [cleanup-preview.md](cleanup-preview.md).
+Optional sections (`--cleanup-preview`, `--network`, etc.) add allowlisted keys documented alongside their respective flags. See [cleanup-preview.md](cleanup-preview.md) and [network-diagnostics.md](network-diagnostics.md).
+
+## Network fields (with `--network`)
+
+| Key | Description |
+|---|---|
+| `network_mode` | `opt_in_bounded_icmp` |
+| `net_<probe>_status` | `ok`, `partial_loss`, `no_reply`, `timeout`, `unavailable`, or `skipped_no_gateway` (`<probe>` = `gateway`, `external_probe_a`, `external_probe_b`) |
+| `net_<probe>_sent` / `_received` | Packet counts or `unavailable` |
+| `net_<probe>_loss_pct` | Packet loss percentage or `unavailable` |
+| `net_<probe>_rtt_{min,avg,max}_ms` | Round-trip milliseconds or `unavailable` |
+| `net_interpretation` | Fixed cautious summary token |
+| `net_network_quality_status` | `not_requested`, `completed`, `incomplete`, or `unavailable` |
 
 ## Cleanup preview fields (with `--cleanup-preview`)
 

@@ -306,5 +306,110 @@ else
   fail "--help missing preview-only note"
 fi
 
+# 12. Issue #4: Opt-in network diagnostics fixtures (zero live network traffic)
+if bash "$script" --network-quality >/dev/null 2>&1; then
+  fail "--network-quality without --network should fail"
+else
+  assert_eq "--network-quality requires --network (exit 2)" "2" "$?"
+fi
+
+# Restore mock run_cmd for network fixture tests
+run_cmd() {
+  case "$1" in
+    /usr/bin/uname) if [ "${2:-}" = "-s" ]; then printf '%s\n' "Darwin"; else printf '%s\n' "arm64"; fi ;;
+    /usr/bin/sw_vers) printf '%s\n' "15.2.1" ;;
+    /usr/sbin/sysctl)
+      case "${3:-}" in
+        hw.memsize) printf '%s\n' "8589934592" ;;
+        kern.memorystatus_vm_pressure_level) printf '%s\n' "1" ;;
+        vm.swapusage) printf '%s\n' "total = 1024.00M  used = 128.00M  free = 896.00M" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    /bin/df) printf '%s\n' "$FIXTURE_DF" ;;
+    /usr/bin/vm_stat) printf '%s\n' "$FIXTURE_VM" ;;
+    /usr/bin/pmset) printf '%s\n' "Now drawing from 'AC Power'" ;;
+    /usr/sbin/ioreg) printf '%s\n' '  "BatteryInstalled" = No' ;;
+    *) return 1 ;;
+  esac
+}
+
+PING_OK='PING 1.1.1.1 (1.1.1.1): 56 data bytes
+--- 1.1.1.1 ping statistics ---
+4 packets transmitted, 4 packets received, 0.0% packet loss
+round-trip min/avg/max/stddev = 10.2/12.5/15.8/1.9 ms'
+
+PING_PARTIAL='--- 8.8.8.8 ping statistics ---
+4 packets transmitted, 2 packets received, 50.0% packet loss
+round-trip min/avg/max/stddev = 20.0/25.0/30.0/5.0 ms'
+
+PING_LOSS='--- 192.168.1.1 ping statistics ---
+4 packets transmitted, 0 packets received, 100.0% packet loss'
+
+FIXTURE_ROUTE="   route to: default
+    gateway: 192.168.1.1
+  interface: en0
+SECRET_SSID=OfficeWiFi"
+
+run_net_cmd() {
+  printf '%s\n' "$1" >> "$SPY_LOG"
+  case "$1" in
+    /sbin/route) printf '%s\n' "$FIXTURE_ROUTE" ;;
+    /sbin/ping)
+      local tgt="" a
+      for a in "$@"; do tgt="$a"; done
+      case "$tgt" in
+        192.168.1.1) printf '%s\n' "$PING_LOSS"; return 2 ;;
+        1.1.1.1) printf '%s\n' "$PING_OK"; return 0 ;;
+        8.8.8.8) printf '%s\n' "$PING_PARTIAL"; return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    /usr/bin/networkQuality) printf '%s\n' 'SECRET_NQ_RAW'; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+reset_spy
+out_net="$(main --share --network)"
+assert_eq "--share --network invokes route+3 pings (4 calls, no nq)" "4" "$(net_call_count)"
+assert_contains "net gateway no_reply" "net_gateway_status: no_reply" "$out_net"
+assert_contains "net gateway 100% loss" "net_gateway_loss_pct: 100.0" "$out_net"
+assert_contains "net gateway missing rtt is unavailable not 0" "net_gateway_rtt_avg_ms: unavailable" "$out_net"
+assert_contains "net ext_a ok" "net_external_probe_a_status: ok" "$out_net"
+assert_contains "net ext_a avg rtt" "net_external_probe_a_rtt_avg_ms: 12.5" "$out_net"
+assert_contains "net ext_b partial_loss" "net_external_probe_b_status: partial_loss" "$out_net"
+assert_contains "net ext_b loss_pct" "net_external_probe_b_loss_pct: 50.0" "$out_net"
+assert_contains "net interp gw filtered" "net_interpretation: gateway_icmp_may_be_filtered_external_reachable" "$out_net"
+assert_contains "net nq not_requested" "net_network_quality_status: not_requested" "$out_net"
+for secret in "192.168.1.1" "en0" "OfficeWiFi" "SECRET_SSID" "SECRET_NQ_RAW"; do
+  assert_not_contains "--share --network excludes $secret" "$secret" "$out_net"
+done
+
+# Gateway absent, timeout, and malformed ping (missing values must be unavailable, not 0)
+FIXTURE_ROUTE="no default route"
+run_net_cmd() {
+  printf '%s\n' "$1" >> "$SPY_LOG"
+  case "$1" in
+    /sbin/route) printf '%s\n' "$FIXTURE_ROUTE"; return 1 ;;
+    /sbin/ping)
+      local tgt="" a
+      for a in "$@"; do tgt="$a"; done
+      case "$tgt" in
+        1.1.1.1) printf '%s\n' 'garbled ping output SECRET_RAW'; return 142 ;;
+        8.8.8.8) printf '%s\n' 'partial line only'; return 1 ;;
+      esac
+      ;;
+  esac
+}
+reset_spy
+out_net_fail="$(main --share --network)"
+assert_contains "absent gateway skipped" "net_gateway_status: skipped_no_gateway" "$out_net_fail"
+assert_contains "timeout ping classified timeout" "net_external_probe_a_status: timeout" "$out_net_fail"
+assert_contains "timeout ping sent unavailable" "net_external_probe_a_sent: unavailable" "$out_net_fail"
+assert_contains "malformed ping unavailable" "net_external_probe_b_status: unavailable" "$out_net_fail"
+assert_contains "malformed ping recv unavailable" "net_external_probe_b_received: unavailable" "$out_net_fail"
+assert_not_contains "malformed ping hides raw text" "SECRET_RAW" "$out_net_fail"
+
 printf '\nFixture summary: %d passed, %d failed\n' "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]

@@ -17,14 +17,15 @@ run_net_cmd() {
 
 usage() {
   printf '%s\n' \
-    'Usage: mac-check [--share] [--ai-readiness] [--cleanup-preview] [--network] [--help]' \
+    'Usage: mac-check [--share] [--ai-readiness] [--cleanup-preview] [--network [--network-quality]] [--help]' \
     '' \
     'Read-only diagnostics. No deletions, setting changes, sudo, or telemetry.' \
     '  (default)          Local macOS health report (no network requests).' \
     '  --share            Emit allowlisted, privacy-filtered output (stdout only; no uploads).' \
     '  --ai-readiness     Include conservative local model memory-budget guidance (no downloads).' \
     '  --cleanup-preview  Preview-only observed sizes for allowlisted user caches (never deletes).' \
-    '  --network          Opt in to gateway, 1.1.1.1, 8.8.8.8 pings and optional networkQuality.' \
+    '  --network          Opt in to bounded ICMP pings (IPv4 gateway, 1.1.1.1, 8.8.8.8; no DNS).' \
+    '  --network-quality  Also run Apple networkQuality -s (requires --network; higher time/data cost).' \
     '  --help, -h         Show this help message and exit 0.'
 }
 
@@ -376,6 +377,7 @@ collect_report() {
   local network="$2"
   local ai_readiness="${3:-0}"
   local cleanup_preview="${4:-0}"
+  local network_quality="${5:-0}"
   local os_ver arch mem_bytes mem_gib volume df_raw storage_pair total_kib avail_kib total_gib avail_gib
   local pressure_raw pressure_level swap_raw swap_pair swap_total_mib swap_used_mib
   local batt_raw batt_pct batt_state_pair batt_source batt_charging ioreg_raw batt_fields
@@ -527,7 +529,7 @@ EOF
   fi
 
   if [ "$network" -eq 1 ]; then
-    run_network_section "$share"
+    run_network_section "$share" "$network_quality"
   fi
 
   if [ "$share" -eq 1 ]; then
@@ -538,56 +540,232 @@ EOF
   fi
 }
 
-run_network_section() {
-  local share="$1"
-  local gateway target
-  gateway="$(run_net_cmd /sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/gateway:/ {print $2; exit}' 2>/dev/null || true)"
-  if [ "$share" -eq 1 ]; then
-    emit_kv 'network_mode' 'opt_in'
-    if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      if run_net_cmd /sbin/ping -c 5 -W 1000 "$gateway" >/dev/null 2>&1; then
-        emit_kv 'gateway_probe' 'ok'
-      else
-        emit_kv 'gateway_probe' 'incomplete'
-      fi
-    else
-      emit_kv 'gateway_probe' 'no_ipv4_gateway'
-    fi
-    local label="external_probe_a"
-    for target in 1.1.1.1 8.8.8.8; do
-      if run_net_cmd /sbin/ping -c 5 -W 1000 "$target" >/dev/null 2>&1; then
-        emit_kv "$label" 'ok'
-      else
-        emit_kv "$label" 'incomplete'
-      fi
-      label="external_probe_b"
-    done
+parse_ping_summary() {
+  # Parses macOS BSD ping output on stdin.
+  # Emits: "<sent> <received> <loss_pct> <rtt_min> <rtt_avg> <rtt_max>"
+  # Missing values are emitted as 'unavailable' (never '0').
+  /usr/bin/awk '
+    /packets transmitted/ {
+      if (match($0, /[0-9]+ packets transmitted/)) {
+        s = substr($0, RSTART, RLENGTH); sub(/ packets transmitted/, "", s); sent = s;
+      }
+      if (match($0, /[0-9]+ (packets )?received/)) {
+        r = substr($0, RSTART, RLENGTH); sub(/ (packets )?received/, "", r); recv = r;
+      }
+      if (match($0, /[0-9]+(\.[0-9]+)?% packet loss/)) {
+        l = substr($0, RSTART, RLENGTH); sub(/% packet loss/, "", l); loss = l;
+      }
+    }
+    /round-trip min\/avg\/max/ {
+      sub(/.*= /, "", $0);
+      sub(/ ms.*/, "", $0);
+      n = split($0, parts, "/");
+      if (n >= 3 && parts[1] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[2] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[3] ~ /^[0-9]+(\.[0-9]+)?$/) {
+        rmin = parts[1]; ravg = parts[2]; rmax = parts[3];
+      }
+    }
+    END {
+      if (sent == "") sent = "unavailable";
+      if (recv == "") recv = "unavailable";
+      if (loss == "") loss = "unavailable";
+      if (rmin == "") rmin = "unavailable";
+      if (ravg == "") ravg = "unavailable";
+      if (rmax == "") rmax = "unavailable";
+      print sent, recv, loss, rmin, ravg, rmax;
+    }
+  ' 2>/dev/null || \
+  awk '
+    /packets transmitted/ {
+      if (match($0, /[0-9]+ packets transmitted/)) {
+        s = substr($0, RSTART, RLENGTH); sub(/ packets transmitted/, "", s); sent = s;
+      }
+      if (match($0, /[0-9]+ (packets )?received/)) {
+        r = substr($0, RSTART, RLENGTH); sub(/ (packets )?received/, "", r); recv = r;
+      }
+      if (match($0, /[0-9]+(\.[0-9]+)?% packet loss/)) {
+        l = substr($0, RSTART, RLENGTH); sub(/% packet loss/, "", l); loss = l;
+      }
+    }
+    /round-trip min\/avg\/max/ {
+      sub(/.*= /, "", $0);
+      sub(/ ms.*/, "", $0);
+      n = split($0, parts, "/");
+      if (n >= 3 && parts[1] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[2] ~ /^[0-9]+(\.[0-9]+)?$/ && parts[3] ~ /^[0-9]+(\.[0-9]+)?$/) {
+        rmin = parts[1]; ravg = parts[2]; rmax = parts[3];
+      }
+    }
+    END {
+      if (sent == "") sent = "unavailable";
+      if (recv == "") recv = "unavailable";
+      if (loss == "") loss = "unavailable";
+      if (rmin == "") rmin = "unavailable";
+      if (ravg == "") ravg = "unavailable";
+      if (rmax == "") rmax = "unavailable";
+      print sent, recv, loss, rmin, ravg, rmax;
+    }
+  ' 2>/dev/null || true
+}
+
+classify_ping_status() {
+  local rc="$1" sent="$2" recv="$3" loss="$4"
+  if [ "$rc" -eq 142 ] || [ "$rc" -eq 124 ]; then
+    printf '%s' 'timeout'
     return 0
   fi
+  if [ "$sent" = "unavailable" ] || [ "$recv" = "unavailable" ]; then
+    printf '%s' 'unavailable'
+    return 0
+  fi
+  if [ "$recv" -eq 0 ] 2>/dev/null; then
+    printf '%s' 'no_reply'
+    return 0
+  fi
+  if [ "$loss" = "0" ] || [ "$loss" = "0.0" ]; then
+    printf '%s' 'ok'
+    return 0
+  fi
+  printf '%s' 'partial_loss'
+}
 
-  section 'Network diagnostics (opt-in)'
-  printf '%s\n' 'These probes send network traffic. ICMP may be blocked.'
+probe_ping_target() {
+  # Emits "<status> <sent> <received> <loss_pct> <rtt_min> <rtt_avg> <rtt_max>"
+  local target="$1" raw rc summary sent recv loss rmin ravg rmax status
+  rc=0
+  raw="$(run_net_cmd /sbin/ping -n -c 4 -W 1000 -t 8 "$target" 2>/dev/null)" || rc=$?
+  summary="$(printf '%s\n' "$raw" | parse_ping_summary)"
+  sent="unavailable"; recv="unavailable"; loss="unavailable"
+  rmin="unavailable"; ravg="unavailable"; rmax="unavailable"
+  if [ -n "$summary" ]; then
+    read -r sent recv loss rmin ravg rmax <<EOF
+$summary
+EOF
+    sent="$(sanitize_uint "$sent")"
+    recv="$(sanitize_uint "$recv")"
+    loss="$(sanitize_num "$loss")"
+    rmin="$(sanitize_num "$rmin")"
+    ravg="$(sanitize_num "$ravg")"
+    rmax="$(sanitize_num "$rmax")"
+  fi
+  status="$(classify_ping_status "$rc" "$sent" "$recv" "$loss")"
+  printf '%s %s %s %s %s %s %s' "$status" "$sent" "$recv" "$loss" "$rmin" "$ravg" "$rmax"
+}
+
+emit_ping_result() {
+  local share="$1" key="$2" title="$3" result="$4"
+  local status sent recv loss rmin ravg rmax
+  read -r status sent recv loss rmin ravg rmax <<EOF
+$result
+EOF
+  if [ "$share" -eq 1 ]; then
+    emit_kv "net_${key}_status" "$status"
+    emit_kv "net_${key}_sent" "$sent"
+    emit_kv "net_${key}_received" "$recv"
+    emit_kv "net_${key}_loss_pct" "$loss"
+    emit_kv "net_${key}_rtt_min_ms" "$rmin"
+    emit_kv "net_${key}_rtt_avg_ms" "$ravg"
+    emit_kv "net_${key}_rtt_max_ms" "$rmax"
+  else
+    printf '  %-18s status=%-18s sent=%s recv=%s loss_pct=%s rtt_ms(min/avg/max)=%s/%s/%s\n' \
+      "$title" "$status" "$sent" "$recv" "$loss" "$rmin" "$ravg" "$rmax"
+  fi
+}
+
+run_network_section() {
+  local share="$1"
+  local run_nq="${2:-0}"
+  local gw_raw gateway gw_res ext_a_res ext_b_res gw_status ext_a_status ext_b_status interp nq_status
+
+  # Handle interrupt cleanly without leaving stray output or changing settings.
+  trap 'printf "\nNetwork diagnostics interrupted.\n" >&2; return 130' INT TERM
+
+  gw_raw="$(run_net_cmd /sbin/route -n get -inet default 2>/dev/null || true)"
+  gateway="$(printf '%s\n' "$gw_raw" | /usr/bin/awk '/gateway:/ {print $2; exit}' 2>/dev/null || \
+             printf '%s\n' "$gw_raw" | awk '/gateway:/ {print $2; exit}' 2>/dev/null || true)"
+
+  if [ "$share" -eq 1 ]; then
+    emit_kv 'network_mode' 'opt_in_bounded_icmp'
+  else
+    section 'Network diagnostics (opt-in)'
+    printf '%s\n' 'Probes send up to 4 ICMP packets per destination (-n, no DNS, max 8s timeout each). ICMP may be blocked or rate-limited.'
+  fi
+
   if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    printf '\n%s\n' 'Default IPv4 gateway:'
-    run_net_cmd /sbin/ping -c 5 -W 1000 "$gateway" || printf '%s\n' 'Gateway probe incomplete.'
+    gw_res="$(probe_ping_target "$gateway")"
   else
-    printf '%s\n' 'No IPv4 gateway found; skipping gateway ping.'
+    gw_res="skipped_no_gateway unavailable unavailable unavailable unavailable unavailable unavailable"
   fi
-  for target in 1.1.1.1 8.8.8.8; do
-    printf '\nTarget: %s\n' "$target"
-    run_net_cmd /sbin/ping -c 5 -W 1000 "$target" || printf '%s\n' 'Probe incomplete.'
-  done
-  if [ -x /usr/bin/networkQuality ]; then
-    printf '\n%s\n' 'Apple networkQuality (may take a minute):'
-    run_net_cmd /usr/bin/networkQuality -s || printf '%s\n' 'networkQuality did not complete.'
+  emit_ping_result "$share" 'gateway' 'IPv4 gateway' "$gw_res"
+
+  ext_a_res="$(probe_ping_target '1.1.1.1')"
+  emit_ping_result "$share" 'external_probe_a' '1.1.1.1' "$ext_a_res"
+
+  ext_b_res="$(probe_ping_target '8.8.8.8')"
+  emit_ping_result "$share" 'external_probe_b' '8.8.8.8' "$ext_b_res"
+
+  gw_status="${gw_res%% *}"
+  ext_a_status="${ext_a_res%% *}"
+  ext_b_status="${ext_b_res%% *}"
+
+  if [ "$gw_status" = "skipped_no_gateway" ]; then
+    interp="no_ipv4_default_route_observed"
+  elif [ "$gw_status" = "no_reply" ] && [ "$ext_a_status" = "ok" ]; then
+    interp="gateway_icmp_may_be_filtered_external_reachable"
+  elif [ "$gw_status" = "ok" ] && [ "$ext_a_status" != "ok" ] && [ "$ext_b_status" != "ok" ]; then
+    interp="gateway_reachable_external_icmp_incomplete_not_proof_of_isp_failure"
+  elif [ "$gw_status" = "ok" ] && [ "$ext_a_status" = "ok" ] && [ "$ext_b_status" = "ok" ]; then
+    interp="gateway_and_external_icmp_responsive"
   else
-    printf '%s\n' 'networkQuality unavailable.'
+    interp="mixed_or_incomplete_icmp_results_not_proof_of_isp_failure"
   fi
+
+  if [ "$share" -eq 1 ]; then
+    emit_kv 'net_interpretation' "$interp"
+  else
+    printf 'Interpretation: %s\n' "$interp"
+    printf '%s\n' 'Caveat: Packet loss or missing ICMP replies alone does not prove an ISP outage; VPNs, routers, or firewalls may filter ICMP.'
+  fi
+
+  if [ "$run_nq" -eq 1 ]; then
+    if [ -x /usr/bin/networkQuality ]; then
+      if [ "$share" -eq 1 ]; then
+        if run_net_cmd /usr/bin/networkQuality -s >/dev/null 2>&1; then
+          nq_status="completed"
+        else
+          nq_status="incomplete"
+        fi
+        emit_kv 'net_network_quality_status' "$nq_status"
+      else
+        printf '\n%s\n' 'Apple networkQuality (opt-in sub-option; may take 30-60s and consume significant data):'
+        if run_net_cmd /usr/bin/networkQuality -s; then
+          nq_status="completed"
+        else
+          printf '%s\n' 'networkQuality did not complete.'
+          nq_status="incomplete"
+        fi
+      fi
+    else
+      nq_status="unavailable"
+      if [ "$share" -eq 1 ]; then
+        emit_kv 'net_network_quality_status' "$nq_status"
+      else
+        printf '%s\n' 'networkQuality unavailable.'
+      fi
+    fi
+  else
+    if [ "$share" -eq 1 ]; then
+      emit_kv 'net_network_quality_status' 'not_requested'
+    else
+      printf '%s\n' 'networkQuality skipped (pass --network-quality with --network to opt in; no portable timeout flag).'
+    fi
+  fi
+
+  trap - INT TERM
 }
 
 main() {
   local share=0
   local network=0
+  local network_quality=0
   local ai_readiness=0
   local cleanup_preview=0
   local seen_help=0
@@ -598,6 +776,7 @@ main() {
       --help|-h) seen_help=1 ;;
       --share) share=1 ;;
       --network) network=1 ;;
+      --network-quality) network_quality=1 ;;
       --ai-readiness) ai_readiness=1 ;;
       --cleanup-preview) cleanup_preview=1 ;;
       *) usage >&2; return 2 ;;
@@ -613,12 +792,18 @@ main() {
     return 0
   fi
 
+  if [ "$network_quality" -eq 1 ] && [ "$network" -ne 1 ]; then
+    printf '%s\n' 'Error: --network-quality requires --network.' >&2
+    usage >&2
+    return 2
+  fi
+
   if [ "$(run_cmd /usr/bin/uname -s 2>/dev/null || uname -s)" != "Darwin" ]; then
     printf '%s\n' 'This diagnostic tool requires macOS.' >&2
     return 1
   fi
 
-  collect_report "$share" "$network" "$ai_readiness" "$cleanup_preview"
+  collect_report "$share" "$network" "$ai_readiness" "$cleanup_preview" "$network_quality"
   return 0
 }
 
