@@ -31,3 +31,14 @@ Structured handoff log for agents and human maintainers collaborating on `macos-
   - `--cleanup-preview` reports observed disk usage only; APFS snapshots/clones/hard links can reduce actually reclaimable space.
 - **Approvals:**
   - Maintainer review and approval required before merging or publishing any release.
+
+### 2026-12-26 — v0.2.0 release prep (`chore/v0.2.0-release-prep`)
+
+- **Base commit:** `c4b9dd2` (`main`, post-merge of PR #5)
+- **Verified baseline:** Post-merge `102/102` fixture checks passed on `c4b9dd2`.
+- **Changes:**
+  - Propagated `INT` (`130`) and `TERM` (`143`) exit codes from `run_network_section` through `collect_report` and `main`; prevented interrupted reports from claiming completion (`report_status: interrupted` / `Report interrupted; output may be incomplete.`).
+  - Added targeted `INT`/`TERM` propagation and non-completion regression tests in `tests/fixtures.sh` (`109/109` passed locally, including Bash 3.2 trap-flag fix since `return` inside `trap` does not exit the enclosing function in Bash 3.2).
+  - Added `CHANGELOG.md`, exact clone/run commands in `README.md`, and required `smoke.sh` + `fixtures.sh` in `CONTRIBUTING.md`.
+- **Approvals:**
+  - No merge, tag, or release performed; awaits maintainer review and approval.
