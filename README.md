@@ -1,5 +1,7 @@
 # macOS Toolkit
 
+[![Smoke checks](https://github.com/Aneeshg-del/macos-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/Aneeshg-del/macos-toolkit/actions/workflows/ci.yml)
+
 A small collection of read-only Mac troubleshooting and productivity workflows, built from practical storage, battery, memory and network diagnostics. It runs with Apple's built-in command-line tools; no installer, administrator access, background process, or package manager is required.
 
 ## Quick start
@@ -28,7 +30,7 @@ See [tool selection and precautions](docs/productivity.md) for the original main
 
 Target: macOS 14 or later, Apple Silicon and Intel. Uses /bin/bash (including Apple's Bash 3.2) and system commands. Not an automatic cleaner or repair tool. Unavailable optional commands are skipped or reported.
 
-Run `bash tests/smoke.sh` to check syntax, help, and argument handling. On macOS it also runs the read-only health report. Network tests are opt-in.
+Run `bash tests/smoke.sh` to check syntax, help, and argument handling. On macOS it also runs the read-only health report. Network tests are opt-in. Hosted CI runs the smoke checks on macOS; it does not perform the opt-in network probes.
 
 ## Contributing
 
