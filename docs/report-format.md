@@ -24,9 +24,22 @@ Excluded by design:
 | `os_version` | Numeric macOS version (e.g. `15.1.0`) | `unavailable` |
 | `architecture` | `arm64`, `x86_64`, or `i386` | `unavailable` |
 | `physical_memory_bytes` | Physical RAM in bytes | `unavailable` |
+| `physical_memory_gib` | Physical RAM in binary GiB | `unavailable` |
+| `memory_pressure_level` | `normal`, `warn`, or `critical` | `unavailable` |
+| `swap_total_mib` | Total swap in MiB | `unavailable` |
+| `swap_used_mib` | Used swap in MiB | `unavailable` |
 | `storage_total_kib` | Total capacity of target volume in KiB | `unavailable` |
 | `storage_available_kib` | Available capacity of target volume in KiB | `unavailable` |
+| `storage_total_gib` | Total capacity in binary GiB | `unavailable` |
+| `storage_available_gib` | Available capacity in binary GiB | `unavailable` |
+| `battery_present` | `yes`, `no`, or `unknown` | `unknown` |
 | `battery_charge` | Charge percentage (`0%`–`100%`) | `unavailable` |
+| `battery_power_source` | `ac`, `battery`, or `unknown` | `unknown` |
+| `battery_charging_state` | `charging`, `discharging`, `charged`, `not_charging`, or `unavailable` | `unavailable` |
+| `battery_cycle_count` | Battery cycle count integer | `unavailable` |
+| `battery_condition_estimate` | `good` (≥80%), `fair` (60–79%), `service_recommended` (<60%), `not_present` | `unavailable` |
+| `ai_readiness_tier` | Included only with `--ai-readiness` | `unavailable` |
+| `ai_readiness_note` | Conservative caveat (with `--ai-readiness`) | — |
 | `report_status` | `complete` | — |
 | `redaction_note` | Explicit caveat on externally appended text | — |
 

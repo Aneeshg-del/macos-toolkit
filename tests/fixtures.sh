@@ -97,6 +97,15 @@ Pages free: 4000."
 FIXTURE_BATT="Now drawing from 'Battery Power'
  -InternalBattery-0 (id=SECRET_UUID)	84%; discharging; 3:12 remaining"
 
+FIXTURE_PRESSURE="2"
+FIXTURE_SWAP="total = 6144.00M  used = 5059.00M  free = 1085.00M  (encrypted)"
+FIXTURE_IOREG='  "BatteryInstalled" = Yes
+  "Serial" = "SECRET_SERIAL_12345"
+  "DeviceName" = "SECRET_DEVICE"
+  "CycleCount" = 142
+  "DesignCapacity" = 5100
+  "AppleRawMaxCapacity" = 4680'
+
 run_cmd() {
   case "$1" in
     /usr/bin/uname)
@@ -106,12 +115,15 @@ run_cmd() {
     /usr/sbin/sysctl)
       case "${3:-}" in
         hw.memsize) printf '%s\n' "$FIXTURE_MEM" ;;
+        kern.memorystatus_vm_pressure_level) printf '%s\n' "$FIXTURE_PRESSURE" ;;
+        vm.swapusage) printf '%s\n' "$FIXTURE_SWAP" ;;
         *) return 1 ;;
       esac
       ;;
     /bin/df) printf '%s\n' "$FIXTURE_DF" ;;
     /usr/bin/vm_stat) printf '%s\n' "$FIXTURE_VM" ;;
     /usr/bin/pmset) printf '%s\n' "$FIXTURE_BATT" ;;
+    /usr/sbin/ioreg) printf '%s\n' "$FIXTURE_IOREG" ;;
     *) return 1 ;;
   esac
 }
@@ -170,6 +182,59 @@ assert_contains "malformed battery fallback" "battery_charge: unavailable" "$out
 for sentinel in "SERIAL_XYZ999" "MY_HOSTNAME" "SECRET_STDERR" "SERIAL_ABC" "/Users/private" "DEAD-BEEF"; do
   assert_not_contains "malformed --share excludes $sentinel" "$sentinel" "$out_bad"
 done
+
+# 8. Issue #2: 8 GB arm64 AI readiness, memory pressure, swap, battery health & privacy
+FIXTURE_VER="15.2.1"
+FIXTURE_ARCH="arm64"
+FIXTURE_MEM="8589934592"
+FIXTURE_DF="Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/disk3s5 239331776 140000000 99331776 59% /System/Volumes/Data"
+FIXTURE_PRESSURE="2"
+FIXTURE_SWAP="total = 6144.00M  used = 5059.00M  free = 1085.00M  (encrypted)"
+FIXTURE_BATT="Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=SECRET_UUID)	84%; discharging; 3:12 remaining"
+FIXTURE_IOREG='  "BatteryInstalled" = Yes
+  "Serial" = "SECRET_SERIAL_12345"
+  "DeviceName" = "SECRET_DEVICE"
+  "CycleCount" = 142
+  "DesignCapacity" = 5100
+  "AppleRawMaxCapacity" = 4680'
+reset_spy
+out_ai8="$(main --share --ai-readiness)"
+assert_eq "--share --ai-readiness makes 0 network calls" "0" "$(net_call_count)"
+assert_contains "8GB memory_pressure warn" "memory_pressure_level: warn" "$out_ai8"
+assert_contains "8GB swap total" "swap_total_mib: 6144.00" "$out_ai8"
+assert_contains "8GB swap used" "swap_used_mib: 5059.00" "$out_ai8"
+assert_contains "8GB storage gib" "storage_available_gib: 94.7" "$out_ai8"
+assert_contains "8GB battery cycles" "battery_cycle_count: 142" "$out_ai8"
+assert_contains "8GB battery condition good" "battery_condition_estimate: good" "$out_ai8"
+assert_contains "8GB ai readiness tier" "ai_readiness_tier: constrained_8gb_small_quantized_1b_4b" "$out_ai8"
+assert_not_contains "ioreg serial stripped" "SECRET_SERIAL_12345" "$out_ai8"
+assert_not_contains "ioreg device stripped" "SECRET_DEVICE" "$out_ai8"
+
+# 9. Higher RAM Intel desktop without battery
+FIXTURE_ARCH="x86_64"
+FIXTURE_MEM="25769803776"
+FIXTURE_PRESSURE="1"
+FIXTURE_SWAP="total = 0.00M  used = 0.00M  free = 0.00M"
+FIXTURE_BATT="Now drawing from 'AC Power'"
+FIXTURE_IOREG='  "BatteryInstalled" = No'
+out_desk="$(main --share --ai-readiness)"
+assert_contains "desktop intel arch" "architecture: x86_64" "$out_desk"
+assert_contains "desktop 24GB tier" "ai_readiness_tier: comfortable_24_32gb_quantized_14b" "$out_desk"
+assert_contains "desktop pressure normal" "memory_pressure_level: normal" "$out_desk"
+assert_contains "desktop battery not_present" "battery_condition_estimate: not_present" "$out_desk"
+
+# 10. Weird / missing pressure, swap, ioreg output
+FIXTURE_PRESSURE="weird"
+FIXTURE_SWAP="not swap"
+FIXTURE_IOREG='  "CycleCount" = -5
+  "DesignCapacity" = 0
+  "AppleRawMaxCapacity" = abc'
+out_weird="$(main --share --ai-readiness)"
+assert_contains "weird pressure unavailable" "memory_pressure_level: unavailable" "$out_weird"
+assert_contains "weird swap total unavailable" "swap_total_mib: unavailable" "$out_weird"
+assert_contains "weird battery condition unavailable" "battery_condition_estimate: unavailable" "$out_weird"
 
 printf '\nFixture summary: %d passed, %d failed\n' "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]
