@@ -543,7 +543,17 @@ EOF
   fi
 
   if [ "$network" -eq 1 ]; then
-    run_network_section "$share" "$network_quality"
+    local net_rc=0
+    run_network_section "$share" "$network_quality" || net_rc=$?
+    if [ "$net_rc" -ne 0 ]; then
+      if [ "$share" -eq 1 ]; then
+        emit_kv 'report_status' 'interrupted'
+        emit_kv 'redaction_note' 'allowlisted_fields_only_no_guarantee_for_appended_text'
+      else
+        printf '\n%s\n' 'Report interrupted; output may be incomplete.'
+      fi
+      return "$net_rc"
+    fi
   fi
 
   if [ "$share" -eq 1 ]; then
@@ -684,6 +694,10 @@ EOF
   fi
 }
 
+has_network_quality() {
+  [ -x /usr/bin/networkQuality ]
+}
+
 _restore_network_traps() {
   local prev_int="$1" prev_term="$2"
   if [ -n "$prev_int" ]; then
@@ -703,12 +717,18 @@ run_network_section() {
   local run_nq="${2:-0}"
   local gw_raw gateway gw_res ext_a_res ext_b_res gw_status ext_a_status ext_b_status interp nq_status
   local prev_int_trap prev_term_trap
+  local net_interrupted_rc=0
 
   prev_int_trap="$(trap -p INT)"
   prev_term_trap="$(trap -p TERM)"
-  trap '_restore_network_traps "$prev_int_trap" "$prev_term_trap"; printf "\nNetwork diagnostics interrupted.\n" >&2; return 130' INT TERM
+  trap 'net_interrupted_rc=130; printf "\nNetwork diagnostics interrupted.\n" >&2' INT
+  trap 'net_interrupted_rc=143; printf "\nNetwork diagnostics terminated.\n" >&2' TERM
 
   gw_raw="$(run_net_cmd /sbin/route -n get -inet default 2>/dev/null || true)"
+  if [ "$net_interrupted_rc" -ne 0 ]; then
+    _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+    return "$net_interrupted_rc"
+  fi
   gateway="$(printf '%s\n' "$gw_raw" | /usr/bin/awk '/gateway:/ {print $2; exit}' 2>/dev/null || \
              printf '%s\n' "$gw_raw" | awk '/gateway:/ {print $2; exit}' 2>/dev/null || true)"
 
@@ -721,15 +741,27 @@ run_network_section() {
 
   if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     gw_res="$(probe_ping_target "$gateway")"
+    if [ "$net_interrupted_rc" -ne 0 ]; then
+      _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+      return "$net_interrupted_rc"
+    fi
   else
     gw_res="skipped_no_gateway unavailable unavailable unavailable unavailable unavailable unavailable"
   fi
   emit_ping_result "$share" 'gateway' 'IPv4 gateway' "$gw_res"
 
   ext_a_res="$(probe_ping_target '1.1.1.1')"
+  if [ "$net_interrupted_rc" -ne 0 ]; then
+    _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+    return "$net_interrupted_rc"
+  fi
   emit_ping_result "$share" 'external_probe_a' '1.1.1.1' "$ext_a_res"
 
   ext_b_res="$(probe_ping_target '8.8.8.8')"
+  if [ "$net_interrupted_rc" -ne 0 ]; then
+    _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+    return "$net_interrupted_rc"
+  fi
   emit_ping_result "$share" 'external_probe_b' '8.8.8.8' "$ext_b_res"
 
   gw_status="${gw_res%% *}"
@@ -756,9 +788,15 @@ run_network_section() {
   fi
 
   if [ "$run_nq" -eq 1 ]; then
-    if [ -x /usr/bin/networkQuality ]; then
+    if has_network_quality; then
+      local nq_rc=0
       if [ "$share" -eq 1 ]; then
-        if run_net_cmd /usr/bin/networkQuality -s >/dev/null 2>&1; then
+        run_net_cmd /usr/bin/networkQuality -s >/dev/null 2>&1 || nq_rc=$?
+        if [ "$net_interrupted_rc" -ne 0 ]; then
+          _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+          return "$net_interrupted_rc"
+        fi
+        if [ "$nq_rc" -eq 0 ]; then
           nq_status="completed"
         else
           nq_status="incomplete"
@@ -766,7 +804,12 @@ run_network_section() {
         emit_kv 'net_network_quality_status' "$nq_status"
       else
         printf '\n%s\n' 'Apple networkQuality (opt-in sub-option; may take 30-60s and consume significant data):'
-        if run_net_cmd /usr/bin/networkQuality -s; then
+        run_net_cmd /usr/bin/networkQuality -s || nq_rc=$?
+        if [ "$net_interrupted_rc" -ne 0 ]; then
+          _restore_network_traps "$prev_int_trap" "$prev_term_trap"
+          return "$net_interrupted_rc"
+        fi
+        if [ "$nq_rc" -eq 0 ]; then
           nq_status="completed"
         else
           printf '%s\n' 'networkQuality did not complete.'
@@ -834,7 +877,7 @@ main() {
   fi
 
   collect_report "$share" "$network" "$ai_readiness" "$cleanup_preview" "$network_quality"
-  return 0
+  return $?
 }
 
 # Only execute main when run directly; sourcing loads pure functions for fixture tests.

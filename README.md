@@ -6,9 +6,12 @@ A small collection of read-only Mac troubleshooting and productivity workflows, 
 
 ## Quick start
 
-Download or clone the repository, open Terminal in its folder, and run:
+Clone the repository, enter its folder, and run `bin/mac-check` directly with `/bin/bash`:
 
 ```sh
+git clone https://github.com/Aneeshg-del/macos-toolkit.git
+cd macos-toolkit
+
 ./bin/mac-check                    # Local health report (no network)
 ./bin/mac-check --share            # Allowlisted, privacy-filtered stdout report
 ./bin/mac-check --ai-readiness     # Adds conservative local model RAM guidance
